@@ -1,0 +1,1 @@
+"NSMicrophoneUsageDescription" = "Used for dictation and the microphone level test. Audio stays in memory, and tests are never transcribed or saved.";

@@ -1,0 +1,26 @@
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -467,6 +467,23 @@
+ #endif
+ 
+ #if GGML_METAL_EMBED_LIBRARY
++#ifdef SAYFALL_METALLIB
++    // Sayfall: use the library compiled at build time, so that the first run does not wait for the compiler.
++    // It has no tensor kernels. Devices with the tensor API, or a missing file, compile the embedded source below.
++#define SAYFALL_STR_(x) #x
++#define SAYFALL_STR(x) SAYFALL_STR_(x)
++    if (!ggml_metal_device_get_props(dev)->has_tensor) {
++        NSURL * url = [[NSBundle mainBundle] URLForResource:@SAYFALL_STR(SAYFALL_METALLIB) withExtension:@"metallib"];
++        NSError * error = nil;
++        res->objs[0] = url ? [device newLibraryWithURL:url error:&error] : nil;
++        if (res->objs[0]) {
++            GGML_LOG_INFO("%s: using precompiled metal library\n", __func__);
++            res->single_library = true;
++            return res;
++        }
++        GGML_LOG_WARN("%s: no precompiled metal library: %s\n", __func__, error ? [[error description] UTF8String] : "not found");
++    }
++#endif
+     GGML_LOG_INFO("%s: using embedded metal library\n", __func__);
+ 
+     // start/end symbols emitted by CMake (see CMakeLists.txt), one pair per kind
