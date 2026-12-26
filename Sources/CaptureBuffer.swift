@@ -1,5 +1,22 @@
 import Foundation
 
+/// Louder than the faint noise of an idle input.
+func audible(_ samples: [Float]) -> Bool { samples.contains { abs($0) > 0.004 } }
+
+/// A Bluetooth headset changes to its microphone mode when recording starts, and that often stops the audio engine.
+/// Opening it again at once keeps the headset in that mode. Other inputs do not get a second try.
+struct InputRetry {
+    static let wait = 0.1
+    let device: UInt32
+    let bluetooth: Bool
+    let started: TimeInterval
+
+    /// `recorded`: seconds of sound so far. More than a moment must be kept, not started over.
+    func allows(now: TimeInterval, device: UInt32?, recorded: Double) -> Bool {
+        bluetooth && device == self.device && now - started < 3 && recorded < 0.5
+    }
+}
+
 /// One buffer per microphone session. Callers serialize access with the audio lock.
 struct CaptureBuffer {
     private var recording = false
@@ -11,6 +28,9 @@ struct CaptureBuffer {
     private var device: UInt32 = 0
     private var invalid = false
     private var received = false
+    /// Real sound has arrived. Until a Bluetooth headset is connected for speech, it delivers nothing or pure zeros.
+    private(set) var live = false
+    var recorded: Double { rate > 0 ? Double(samples.count) / rate : 0 }
 
     mutating func start(device: UInt32, rate: Double, meterOnly: Bool, now: TimeInterval) {
         self = CaptureBuffer()
@@ -34,6 +54,7 @@ struct CaptureBuffer {
         for value in chunk {
             guard value.isFinite else { invalid = true; return }
             peak = max(peak, abs(value))
+            if value != 0 { live = true }
         }
         if !meterOnly { samples.append(contentsOf: chunk) }
     }
@@ -46,6 +67,12 @@ struct CaptureBuffer {
     func healthy(now: TimeInterval, running: Bool, selected: UInt32?, actual: UInt32?) -> Bool {
         recording && !invalid && running && device != 0 && device == selected &&
             device == actual && now - lastFrame < 2.5
+    }
+
+    /// What was recorded before the input failed. A chunk is checked before it is added, so all of this is sound.
+    mutating func salvage() -> ([Float], Double) {
+        defer { self = CaptureBuffer() }
+        return recording ? (samples, rate) : ([], 0)
     }
 
     mutating func stop() -> ([Float], Double) {

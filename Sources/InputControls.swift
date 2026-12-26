@@ -59,6 +59,25 @@ final class InputControls: ObservableObject {
     @Published var locked = false
     @Published var key: DictationKey?
     @Published var keyStatus = ""
+    /// The longest single recording. Takes effect with the next one.
+    static let minuteChoices = 2...5
+    @Published var minutes: Int = {
+        let saved = InputControls.store.integer(forKey: "recordingMinutes")
+        return minuteChoices.contains(saved) ? saved : minuteChoices.lowerBound
+    }() {
+        didSet { defaults.set(minutes, forKey: "recordingMinutes") }
+    }
+    @Published var otherSound = OtherSoundChoice(rawValue: InputControls.store.integer(forKey: "otherSound")) ?? .keep {
+        didSet { defaults.set(otherSound.rawValue, forKey: "otherSound"); checkSound() }
+    }
+    @Published private(set) var soundAdjustable = true
+    var soundDevices: SoundDevices = SystemSound()
+    private func checkSound() {
+        let can = OtherSound.adjustable(otherSound, soundDevices)
+        if soundAdjustable != can { soundAdjustable = can }
+    }
+    /// Whisper dropped words in long Chinese speech. For the languages it is recommended for, there is nothing better.
+    var suggestsQwen: Bool { model.usesWhisper && ["zh", "auto", "en"].contains(Self.languages[language].1) }
     @Published var audioStatus = ""
     @Published var loginStatus = SMAppService.mainApp.status
     @Published var loginError = ""
@@ -159,6 +178,7 @@ final class InputControls: ObservableObject {
         refreshAccess()
         models.refresh()
         findModel()
+        checkSound()
         let list = AudioInput.devices()
         if devices != list { devices = list }
         let defaultID = AudioInput.current("")
@@ -402,6 +422,32 @@ struct SettingsShell: View {
             if !controls.audioStatus.isEmpty { Text(controls.audioStatus).foregroundStyle(.orange) }
             if controls.microphoneAccess != .authorized { Button(L("前往“权限与帮助”")) { controls.page = .help } }
         }
+        Section(L("录音")) {
+            Picker(L("单次最长录音"), selection: $controls.minutes) {
+                ForEach(InputControls.minuteChoices, id: \.self) { Text(L("%@ 分钟", String($0))).tag($0) }
+            }
+            Text(L("最后 30 秒显示剩余时间，到时自动停止并识别。")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if controls.minutes > 3 {
+                Text(controls.suggestsQwen
+                     ? L("录音越长，等待越久。5 分钟的录音可能要等十几秒，超过 600 字时不做智能润色。长录音建议使用 Qwen3-ASR。")
+                     : L("录音越长，等待越久。5 分钟的录音可能要等十几秒，超过 600 字时不做智能润色。"))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Picker(L("录音时其他声音"), selection: $controls.otherSound) {
+                Text(L("不改变")).tag(OtherSoundChoice.keep)
+                Text(L("降低")).tag(OtherSoundChoice.lower)
+                Text(L("静音")).tag(OtherSoundChoice.mute)
+            }
+            if !controls.soundAdjustable {
+                Text(L("当前输出设备不能由系统调节音量，这项设置暂时不起作用。"))
+                    .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            } else if controls.otherSound != .keep {
+                Text(controls.otherSound == .lower
+                     ? L("录音时把系统音量降到原来的五分之一，结束后恢复。通话和会议的声音也会变小。")
+                     : L("录音时关闭系统声音，结束后恢复。通话和会议的声音也会听不到。"))
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }.disabled(controls.locked)
         Section(L("识别")) {
             Picker(L("识别模型"), selection: Binding(get: { controls.model }, set: controls.choose)) {
                 ForEach(SpeechModel.builtIn + controls.models.added.map(SpeechModel.own), id: \.rawValue) { model in

@@ -248,13 +248,14 @@ final class PasteBuffer {
 }
 
 enum PasteOutcome {
-    case sent, tried, copied, moved, copyFailed, conflict
+    case sent, tried, copied, moved, partial, copyFailed, conflict
     var message: String {
         switch self {
         case .sent: return L("已发送粘贴")
         case .tried: return L("没出现？按 ⌘V")
         case .copied: return L("已复制，请按 ⌘V 粘贴")
         case .moved: return L("输入位置变了，已复制，请按 ⌘V 粘贴")
+        case .partial: return L("录音中断，已复制录到的部分，请按 ⌘V")
         case .copyFailed: return L("复制失败，请从菜单重试")
         case .conflict: return L("剪贴板已改变，请从菜单复制上次结果")
         }
@@ -269,6 +270,7 @@ enum PasteOutcome {
         switch self {
         case .sent: return nil
         case .tried: return (message, 1.2)
+        case .partial: return (message, 4)
         default: return (message, 3)
         }
     }
@@ -283,6 +285,13 @@ func pressPaste(_ pid: pid_t) -> Bool {
     down.postToPid(pid)
     up.postToPid(pid)
     return true
+}
+
+/// The recording broke off. Its text is not complete, so it is never pasted, only offered.
+func copyPartial(_ text: String, clipboard: Int, buffer: PasteBuffer = .shared,
+                 copy: (String) -> Bool = { copyText($0) }) -> PasteOutcome {
+    guard buffer.unchanged(since: clipboard) else { return .conflict }
+    return copy(text) ? .partial : .copyFailed
 }
 
 /// `undisturbed`: no click, typing or password protection since recording began. Without it, an unknown input is only copied.

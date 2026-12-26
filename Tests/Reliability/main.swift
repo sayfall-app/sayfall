@@ -7,6 +7,70 @@ func expect(_ ok: Bool, line: UInt = #line) {
     precondition(ok, "Reliability check failed at line \(line)")
     checks += 1
 }
+
+// Pretend output devices kept in a file, so other processes see them too. No real volume is touched.
+struct FakeOutput: Codable { var volume: Float?; var muted: Bool? }
+struct FakeSound: SoundDevices {
+    let file: URL
+    var steps: Float = 16
+    struct State: Codable { var standard: String?; var outputs: [String: FakeOutput] }
+    var state: State {
+        get { try! JSONDecoder().decode(State.self, from: Data(contentsOf: file)) }
+        nonmutating set { try! JSONEncoder().encode(newValue).write(to: file, options: .atomic) }
+    }
+    func standard() -> String? { state.standard }
+    func volume(_ uid: String) -> Float? { state.outputs[uid]?.volume }
+    func muted(_ uid: String) -> Bool? { state.outputs[uid]?.muted }
+    func setVolume(_ uid: String, _ value: Float) { if volume(uid) != nil { state.outputs[uid]!.volume = (value * steps).rounded() / steps } }
+    func setMuted(_ uid: String, _ value: Bool) { if muted(uid) != nil { state.outputs[uid]!.muted = value } }
+}
+if let at = CommandLine.arguments.firstIndex(of: "--sound-guard") {
+    SoundGuard.serve(FakeSound(file: URL(fileURLWithPath: CommandLine.arguments[at + 1])), save: { _ in })
+}
+if let at = CommandLine.arguments.firstIndex(of: "--sound-crash") {
+    // Stands in for the app: changes the sound and never gets to take it back.
+    let path = CommandLine.arguments[at + 1], choice = OtherSoundChoice(rawValue: Int(CommandLine.arguments[at + 2])!)!
+    let watcher = SoundGuard(executable: Bundle.main.executableURL, arguments: ["--sound-guard", path])
+    let sound = OtherSound(devices: FakeSound(file: URL(fileURLWithPath: path)), changes: [], save: { watcher.watch($0) }, later: { _ in })
+    sound.begin(choice)
+    if CommandLine.arguments.contains("--ends") { sound.finish(); watcher.watch([]) }
+    print("ready"); fflush(stdout)
+    while true { sleep(1) }
+}
+/// A Bluetooth headset with one volume and mute switch for music and another for speech, as macOS keeps them.
+/// What arrives before it is connected for speech is noted by the system but never heard.
+final class FakeHeadset: SoundDevices {
+    struct Mode: Equatable { var level: Float = 0.5, off = false }
+    var music = Mode(level: 0.375), speech = Mode()
+    var talking = false, linked = true, obeysMute = true, slow = false, gone = false
+    private var heard: Float = 0.375, silent = false, shown: Float?
+    /// The largest step up that could be heard.
+    var jump: Float = 0
+    private var mode: Mode { get { talking ? speech : music } set { if talking { speech = newValue } else { music = newValue } } }
+    var loudness: Float { silent ? 0 : heard }
+    var untouched: Bool { music == Mode(level: 0.375) && speech == Mode() }
+    func standard() -> String? { gone ? nil : "headset" }
+    func speaking(_ uid: String) -> Bool { !gone && talking }
+    func volume(_ uid: String) -> Float? { defer { shown = nil }; return gone ? nil : shown ?? mode.level }
+    func muted(_ uid: String) -> Bool? { gone ? nil : mode.off }
+    func setVolume(_ uid: String, _ value: Float) {
+        if gone { return }
+        if slow { shown = mode.level }
+        let before = loudness
+        if linked, value != mode.level { heard = value }
+        mode.level = value
+        jump = max(jump, loudness - before)
+    }
+    func setMuted(_ uid: String, _ value: Bool) {
+        if gone { return }
+        let before = loudness
+        if linked, obeysMute || !talking, value != mode.off { silent = value }
+        mode.off = value
+        jump = max(jump, loudness - before)
+    }
+    func talk() { talking = true; linked = false; heard = 0.5; silent = false; shown = nil }
+    func play() { talking = false; linked = true; heard = music.level; silent = music.off; shown = nil }
+}
 func target(pid: pid_t = 19, bundle: String? = "com.apple.TextEdit",
             field: NSString? = "field-1", window: NSString? = "window-1",
             trusted: Bool = true, role: String? = "AXTextArea", subrole: String? = nil,
@@ -77,6 +141,7 @@ expect(PasteOutcome.tried.notice(fallback: false, app: "com.apple.Notes")! == ("
 for other in [PasteOutcome.copied, .moved, .copyFailed, .conflict] {
     expect(other.notice(fallback: false, app: weChat)! == (other.message, 3))
 }
+expect(PasteOutcome.partial.notice(fallback: false)! == ("录音中断，已复制录到的部分，请按 ⌘V", 4))
 // Clicks and typing since recording began. The shortcut and its repeats do not count.
 do {
     var clicks: UInt32 = 7, keys: UInt32 = .max
@@ -128,6 +193,250 @@ expect(search().check(target(subrole: "AXSecureTextField"), at: 101) == .secure)
 // A start without a window cannot prove that a later input belongs to the same place.
 expect(search(target(field: nil, window: nil)).check(target(), at: 101) == .waiting)
 expect(search(target(field: nil, window: nil)).check(target(), at: 102.5) == .missing)
+
+// Other sound while recording.
+let soundFolder = FileManager.default.temporaryDirectory.appendingPathComponent("sayfall-sound-\(getpid())")
+try FileManager.default.createDirectory(at: soundFolder, withIntermediateDirectories: true)
+do {
+    let fake = FakeSound(file: soundFolder.appendingPathComponent("devices.json"))
+    var disk = [SoundChange](), waiting = [() -> Void](), rests = 0
+    func set(_ volume: Float?, _ muted: Bool? = false) {
+        fake.state = .init(standard: "speakers", outputs: ["speakers": FakeOutput(volume: volume, muted: muted), "headset": FakeOutput(volume: 0.5, muted: false)])
+    }
+    func open(_ changes: [SoundChange] = []) -> OtherSound {
+        waiting = []
+        return OtherSound(devices: fake, changes: changes, save: { disk = $0 }, later: { waiting.append($0) }, idle: { rests += 1 })
+    }
+    func look() { let now = waiting; waiting = []; now.forEach { $0() } }
+    func now(_ uid: String = "speakers") -> FakeOutput { fake.state.outputs[uid]! }
+
+    // Down and back at once, then forgotten after the second look.
+    set(0.75); var sound = open()
+    sound.begin(.lower)
+    expect(now().volume! < 0.2 && now().volume! > 0 && now().muted == false && disk.count == 1 && disk[0].before == 0.75)
+    sound.end()
+    expect(now().volume == 0.75 && !disk.isEmpty)
+    look()
+    expect(now().volume == 0.75 && disk.isEmpty && rests == 1)
+    sound.end(); look() // Ending twice, or without a beginning, does nothing.
+    expect(now().volume == 0.75)
+    sound.begin(.mute)
+    expect(now().muted == true && now().volume == 0.75)
+    sound.end()
+    expect(now().muted == false)
+    look()
+    expect(disk.isEmpty)
+    sound.begin(.keep); expect(now().volume == 0.75 && now().muted == false); sound.end()
+
+    // Many short recordings never add up, also when the next one starts before the second look.
+    for _ in 0..<6 { sound.begin(.lower); expect(now().volume! < 0.2); sound.end(); expect(now().volume == 0.75) }
+    look(); expect(now().volume == 0.75 && disk.isEmpty)
+    // The second look of the last recording leaves the next one alone.
+    sound.begin(.lower); sound.end(); sound.begin(.lower)
+    look(); expect(now().volume! < 0.2)
+    sound.end(); look(); expect(now().volume == 0.75 && disk.isEmpty)
+
+    // The user's own changes win.
+    sound.begin(.lower); fake.setVolume("speakers", 0.5); sound.end(); look()
+    expect(now().volume == 0.5 && disk.isEmpty)
+    sound.begin(.mute); fake.setMuted("speakers", false); fake.setVolume("speakers", 0.25); sound.end(); look()
+    expect(now().volume == 0.25 && now().muted == false && disk.isEmpty)
+    sound.begin(.lower); sound.end(); fake.setVolume("speakers", 1); look()
+    expect(now().volume == 1)
+    // Silent already: nothing to do and nothing to undo.
+    for (volume, muted) in [(Float(0), false), (0.5, true)] {
+        set(volume, muted); sound = open()
+        for choice in [OtherSoundChoice.lower, .mute] { sound.begin(choice); expect(now().volume == volume && now().muted == muted && disk.isEmpty); sound.end(); look() }
+        expect(now().volume == volume && now().muted == muted)
+    }
+
+    // Almost silent: before and after are nearly the same, and still it comes back.
+    for volume in [Float(0.0156), 0.02, 0.024, 0.03] {
+        for choice in [OtherSoundChoice.lower, .mute] {
+            var fine = fake; fine.steps = 10_000
+            set(volume, nil); waiting = []
+            sound = OtherSound(devices: fine, changes: [], save: { disk = $0 }, later: { waiting.append($0) })
+            sound.begin(choice); expect(now().volume! < volume / 2)
+            sound.end(); look(); expect(abs(now().volume! - volume) < 0.0002 && disk.isEmpty)
+        }
+    }
+
+    // Another output in the middle: the first one comes back, the new one is left alone.
+    set(0.75); sound = open()
+    sound.begin(.lower); fake.state.standard = "headset"; sound.end(); look()
+    expect(now().volume == 0.75 && now("headset").volume == 0.5 && disk.isEmpty)
+    // Unplugged in the middle: remembered, also over a new launch, until it is back.
+    set(0.75); sound = open()
+    sound.begin(.lower)
+    let low = now(), before = rests
+    fake.state.outputs["speakers"] = nil; fake.state.standard = "headset"
+    sound.end(); look()
+    expect(disk.count == 1 && rests == before + 1 && now("headset").volume == 0.5)
+    sound = open(disk); sound.settle(); look()
+    expect(disk.count == 1)
+    fake.state.outputs["speakers"] = low; sound.settle(); look()
+    expect(now().volume == 0.75 && disk.isEmpty)
+    // A headset that ignores the first attempt gets a second one.
+    set(0.75); sound = open()
+    sound.begin(.lower); let quiet = now().volume; sound.end(); fake.state.outputs["speakers"]!.volume = quiet; look()
+    expect(now().volume == 0.75 && disk.isEmpty)
+
+    // After a crash, at whatever point it happened.
+    for (after, volume) in [(Float?.none, Float(0.125)), (nil, 0.75), (0.125, 0.125), (0.125, 0.75)] {
+        set(volume); sound = open([SoundChange(uid: "speakers", mutes: false, before: 0.75, after: after)]); sound.settle(); look()
+        expect(now().volume == 0.75 && disk.isEmpty)
+    }
+    set(0.5); sound = open([SoundChange(uid: "speakers", mutes: false, before: 0.75, after: 0.125)]); sound.settle(); look()
+    expect(now().volume == 0.5) // Changed by hand since.
+    set(0.75, true); sound = open([SoundChange(uid: "speakers", mutes: true, before: 0)]); sound.settle(); look()
+    expect(now().muted == false && disk.isEmpty)
+    set(0.75); sound = open(); sound.begin(.lower); sound.finish()
+    expect(now().volume == 0.75 && disk.isEmpty)
+
+    // Devices the system cannot change, or only in part.
+    set(nil, nil); sound = open()
+    expect(!OtherSound.adjustable(.lower, fake) && !OtherSound.adjustable(.mute, fake) && OtherSound.adjustable(.keep, fake))
+    sound.begin(.lower); sound.end(); sound.begin(.mute); sound.end(); look(); expect(disk.isEmpty)
+    set(0.75, nil); sound = open()
+    expect(OtherSound.adjustable(.mute, fake))
+    sound.begin(.mute); expect(now().volume == 0); sound.end(); look(); expect(now().volume == 0.75)
+    set(nil, false); expect(!OtherSound.adjustable(.lower, fake) && OtherSound.adjustable(.mute, fake))
+    fake.state.standard = nil; sound = open(); sound.begin(.lower); sound.end(); expect(disk.isEmpty)
+}
+// A Bluetooth headset that changes to its microphone mode while the sound goes down.
+for choice in [OtherSoundChoice.lower, .mute] {
+    for (obeys, slow) in [(true, false), (true, true), (false, false), (false, true)] {
+        let headset = FakeHeadset(); headset.obeysMute = obeys; headset.slow = slow
+        var disk = [SoundChange](), waiting = [() -> Void]()
+        func open() -> OtherSound { waiting = []; return OtherSound(devices: headset, changes: disk, save: { disk = $0 }, later: { waiting.append($0) }) }
+        func look() { for _ in 0..<2 { let now = waiting; waiting = []; now.forEach { $0() } } }
+        func quiet() -> Bool { choice == .mute ? headset.loudness == 0 : abs(headset.loudness - 0.1) < 0.001 }
+        var sound = open()
+        // The change to the microphone mode comes before or after the first attempt.
+        for early in [true, false, true] {
+            if early { headset.talk(); sound.begin(choice) } else { sound.begin(choice); headset.talk() }
+            headset.linked = true
+            expect(headset.loudness == 0.5) // Lost on the way, as on the real one.
+            sound.again()
+            expect(quiet() && !disk.isEmpty)
+            sound.again() // A second call changes nothing for good.
+            expect(quiet())
+            headset.jump = 0
+            sound.end()
+            expect(headset.speech == .init() && headset.loudness == 0.5) // While it is still in this mode.
+            if !slow { expect(headset.jump > 0 && headset.jump < 0.07) } // In small steps, or it pops.
+            headset.play()
+            look()
+            // A slow one cannot confirm it in time, so the note stays until the next time.
+            expect(headset.untouched && headset.loudness == 0.375 && (slow || disk.isEmpty))
+        }
+        sound.again() // Too late: the recording is over.
+        headset.talk(); headset.linked = true; sound.settle(anyMode: false); look(); headset.play()
+        expect(headset.untouched && disk.isEmpty)
+
+        // It leaves the microphone mode before anything is taken back, or the app has died: remembered until the next time.
+        for dies in [false, true] {
+            headset.talk(); sound.begin(choice); headset.linked = true; sound.again()
+            headset.play()
+            if dies { OtherSound(devices: headset, changes: disk, save: { disk = $0 }, later: { _ in }).finish(); sound = open(); sound.settle() }
+            else { sound.end() }
+            look()
+            expect(headset.music == .init(level: 0.375) && headset.speech != .init() && !disk.isEmpty)
+            // Meanwhile music at any volume, or muted by hand, is left alone.
+            headset.music = .init(level: 0, off: true)
+            sound.settle(anyMode: false); look()
+            expect(headset.music == .init(level: 0, off: true) && !disk.isEmpty)
+            headset.music = .init(level: 0.375)
+            headset.talk(); headset.linked = true; sound.settle(anyMode: false); look()
+            expect(headset.speech == .init() && disk.isEmpty)
+            headset.play(); look()
+            expect(headset.untouched && disk.isEmpty)
+            // The same, but the next time is a recording.
+            headset.talk(); sound.begin(choice); headset.linked = true; sound.again(); headset.play(); sound.end(); look()
+            expect(!disk.isEmpty)
+            sound.begin(choice); headset.talk(); headset.linked = true; sound.again()
+            expect(quiet())
+            sound.end(); headset.play(); look()
+            expect(headset.untouched && (slow || disk.isEmpty))
+        }
+
+        // The app dies while the volume comes up, at any step.
+        for step in 1...4 {
+            var seen = 0, left = [SoundChange]()
+            headset.talk()
+            let dying = OtherSound(devices: headset, changes: [], save: { disk = $0 }, later: { _ in }, pause: {
+                seen += 1
+                guard seen == step else { return }
+                left = disk
+                let level = headset.speech, sound = headset.loudness
+                OtherSound(devices: headset, changes: left, save: { left = $0 }, later: { _ in }).finish()
+                expect(level.level < 0.5 && sound < 0.5 && headset.speech == .init())
+            })
+            dying.begin(choice); headset.linked = true; dying.again(); dying.end()
+            expect(seen >= step)
+            headset.play(); disk = []
+            expect(headset.music.level == 0.375)
+        }
+        // The user has set a volume meanwhile, so there is nothing to bring up.
+        headset.talk(); sound = open(); sound.begin(choice); headset.linked = true; sound.again()
+        headset.setMuted("headset", false); headset.setVolume("headset", 0.75); _ = headset.volume("headset"); sound.end()
+        expect(headset.speech.level == 0.75)
+        look(); headset.play(); look(); headset.speech = .init(); disk = []; sound = open()
+
+        // Taken off in the middle.
+        headset.talk(); sound.begin(choice); headset.linked = true; sound.again()
+        headset.gone = true; sound.end(); look()
+        expect(!disk.isEmpty)
+        headset.gone = false; headset.play(); sound.settle(anyMode: false); look()
+        headset.talk(); headset.linked = true; sound.settle(anyMode: false); look(); headset.play()
+        expect(headset.untouched && disk.isEmpty)
+    }
+    let quiet = FakeHeadset(); quiet.music.off = true
+    let sound = OtherSound(devices: quiet, changes: [], save: { _ in }, later: { _ in })
+    sound.begin(choice); sound.again(); sound.end()
+    expect(quiet.music == .init(level: 0.375, off: true)) // Muted by the user already.
+}
+// Only a Bluetooth headset that is still there gets a second try, and only at the start.
+let again = InputRetry(device: 7, bluetooth: true, started: 100)
+expect(again.allows(now: 100.1, device: 7, recorded: 0) && again.allows(now: 102.9, device: 7, recorded: 0.4))
+expect(!again.allows(now: 103, device: 7, recorded: 0) && !again.allows(now: 101, device: 7, recorded: 0.5))
+expect(!again.allows(now: 101, device: 8, recorded: 0) && !again.allows(now: 101, device: nil, recorded: 0))
+expect(!InputRetry(device: 7, bluetooth: false, started: 100).allows(now: 100.1, device: 7, recorded: 0))
+do {
+    var early = CaptureBuffer()
+    early.start(device: 7, rate: 10, meterOnly: false, now: 0)
+    [Float](repeating: 0, count: 4).withUnsafeBufferPointer { early.append($0, rate: 10, now: 0.1) }
+    expect(!early.live && early.recorded == 0.4)
+    [Float(0), 0.001].withUnsafeBufferPointer { early.append($0, rate: 10, now: 0.2) }
+    expect(early.live && early.recorded == 0.6)
+    early.start(device: 7, rate: 10, meterOnly: false, now: 1)
+    expect(!early.live && early.recorded == 0)
+}
+// A process that is killed while the sound is down. Its guard takes the change back and leaves.
+for (choice, ends) in [(OtherSoundChoice.lower, false), (.mute, false), (.lower, true)] {
+    let fake = FakeSound(file: soundFolder.appendingPathComponent("crash-\(choice.rawValue)-\(ends).json"))
+    fake.state = .init(standard: "speakers", outputs: ["speakers": FakeOutput(volume: 0.75, muted: false)])
+    func guards() -> Int {
+        let find = Process(), pipe = Pipe()
+        find.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); find.arguments = ["-f", "sound-guard " + fake.file.path]; find.standardOutput = pipe
+        try! find.run(); let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)!; find.waitUntilExit()
+        return text.split(separator: "\n").count
+    }
+    let victim = Process(), output = Pipe()
+    victim.executableURL = Bundle.main.executableURL
+    victim.arguments = ["--sound-crash", fake.file.path, "\(choice.rawValue)"] + (ends ? ["--ends"] : [])
+    victim.standardOutput = output
+    try victim.run()
+    _ = output.fileHandleForReading.availableData
+    let during = fake.state.outputs["speakers"]!
+    if ends { usleep(300_000); expect(during.volume == 0.75 && guards() == 0) } // Restored normally, so no guard stays.
+    else { expect((choice == .mute ? during.muted == true : during.volume! < 0.2) && guards() == 1) }
+    kill(victim.processIdentifier, SIGKILL); victim.waitUntilExit()
+    let limit = Date(timeIntervalSinceNow: 3)
+    while Date() < limit, fake.state.outputs["speakers"]!.volume != 0.75 || fake.state.outputs["speakers"]!.muted != false || guards() > 0 { usleep(30_000) }
+    expect(fake.state.outputs["speakers"]!.volume == 0.75 && fake.state.outputs["speakers"]!.muted == false && guards() == 0)
+}
+try? FileManager.default.removeItem(at: soundFolder)
 
 var capture = CaptureBuffer()
 // Built-in mic 87 and output 80, as in the default aggregate on a MacBook.
@@ -197,6 +506,25 @@ append([0.3])
 let (samples, rate) = capture.stop()
 expect(samples == [0.1, 0.2, 0.3] && rate == 48_000)
 expect(!connected() && capture.stop().0.isEmpty)
+// The input fails in the middle: a gap, another sample rate or broken samples. What came before survives.
+let failures: [() -> Void] = [{ append([0.9], at: 13) }, { append([0.9], rate: 44_100) }, { append([0.9, .nan]) }]
+for fail in failures {
+    begin()
+    append([0.1, 0.2])
+    fail()
+    append([0.7]) // Nothing after the failure is added.
+    expect(!connected())
+    let salvaged = capture.salvage()
+    expect(salvaged.0 == [0.1, 0.2] && salvaged.1 == 48_000)
+    expect(capture.salvage().0.isEmpty && capture.stop().0.isEmpty)
+}
+begin()
+append([0.1, 0.2])
+expect(!connected(actual: nil) && capture.salvage().0 == [0.1, 0.2]) // The device is gone.
+begin(meter: true)
+append([0.5])
+expect(capture.salvage().0.isEmpty)
+expect(audible([0, -0.01]) && !audible([0, 0.003]) && !audible([]))
 
 var gesture = RecordingGesture()
 func press(_ time: Double) -> RecordingGesture.Action {
@@ -356,6 +684,16 @@ if CommandLine.arguments.contains("--pasteboard") {
             expect(message == wanted && keys == 0 && board.string(forType: .string) == (user ? "停止后复制" : "新文字"))
         }
     }
+    put("停止后复制")
+    // The recording broke off: only copied, and not over something the user copied since.
+    put("更早的内容")
+    var offered = [String]()
+    let broke = buffer.stamp
+    expect(copyPartial("前半段", clipboard: broke, buffer: buffer, copy: { offered.append($0); return false }) == .copyFailed)
+    expect(copyPartial("前半段", clipboard: broke, buffer: buffer, copy: { put($0); return true }) == .partial)
+    expect(board.string(forType: .string) == "前半段" && offered == ["前半段"])
+    expect(copyPartial("后来", clipboard: broke, buffer: buffer, copy: { put($0); return true }) == .conflict)
+    expect(board.string(forType: .string) == "前半段")
     put("停止后复制")
     // Unknown input in the same window: the text goes to the clipboard first and stays there.
     var pressed = [pid_t](), now = vague, calm = true

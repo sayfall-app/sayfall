@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
     if (transcribe_open(argv[1], nullptr, nullptr, &session) != TRANSCRIBE_OK) return 3;
     uint32_t frames;
     while (fread(&frames, sizeof(frames), 1, stdin) == 1) {
-        if (!frames || frames > 16000 * 150) break;
+        if (!frames || frames > 16000 * 330) break;
         std::vector<float> pcm(frames);
         if (fread(pcm.data(), sizeof(float), frames, stdin) != frames) break;
         const auto status = transcribe_run(session, pcm.data(), frames, nullptr);

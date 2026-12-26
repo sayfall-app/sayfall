@@ -4,13 +4,13 @@ cd "$(dirname "$0")"
 mkdir -p .build
 # The installer runs as a script, so nothing else would notice a broken one.
 swiftc -module-cache-path "$PWD/.build/modules" -typecheck install.swift
-swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/Corrections.swift Sources/Profiles.swift Sources/InstalledApps.swift Sources/Polish.swift Tests/main.swift -o .build/test-text
+swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/Corrections.swift Sources/Profiles.swift Sources/InstalledApps.swift Sources/Polish.swift Sources/Vocabulary.swift Tests/main.swift -o .build/test-text
 .build/test-text
 swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/RecordingGesture.swift Sources/HotKeys.swift Tests/Gestures/main.swift -o .build/test-gestures
 .build/test-gestures
 swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/Corrections.swift Sources/Capsule.swift Sources/Insertion.swift Sources/HUD.swift Tests/Capsule/main.swift -o .build/test-capsule
 .build/test-capsule
-swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/RecordingGesture.swift Sources/CaptureBuffer.swift Sources/AudioInput.swift Sources/Insertion.swift Tests/Reliability/main.swift -o .build/test-reliability
+swiftc -module-cache-path "$PWD/.build/modules" Sources/Localization.swift Sources/RecordingGesture.swift Sources/CaptureBuffer.swift Sources/AudioInput.swift Sources/Insertion.swift Sources/OtherSound.swift Tests/Reliability/main.swift -o .build/test-reliability
 .build/test-reliability "$@"
 # Production pipe and worker loop with a stub engine. No model or network needed.
 mkdir -p .build/pipeline

@@ -35,8 +35,9 @@ final class PolishEngine {
             let task = DispatchWorkItem { [weak self] in self?.unload() }
             expiry = task
             queue.asyncAfter(deadline: .now() + 120, execute: task)
+            let filter = TermFilter(source)
             let terms = settings.corrections.useDictionary
-                ? settings.corrections.phrases.filter(\.enabled).map(\.written) : []
+                ? settings.corrections.phrases.filter { $0.enabled && filter.mayContain($0.written) }.map(\.written) : []
             return PolishPolicy.validate(response, source: source, terms: terms)
         } catch {
             unload()

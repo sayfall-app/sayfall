@@ -154,7 +154,7 @@ final class HUD: NSObject {
 
     /// `searching`: the input is not known yet, so stay clear of the bottom of the screen.
     func record(mode: InputMode, target: Destination, searching: Bool, escape: Bool, instruction: String,
-                level: @escaping () -> Float?) {
+                limit: TimeInterval, level: @escaping () -> Float?) {
         stopTimers()
         let start = ProcessInfo.processInfo.systemUptime
         raised = searching
@@ -167,7 +167,7 @@ final class HUD: NSObject {
         panel.orderFrontRegardless()
         let ticker = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, let peak = level() else { return }
-            self.capsule.advance(peak: peak, seconds: ProcessInfo.processInfo.systemUptime - start)
+            self.capsule.advance(peak: peak, seconds: ProcessInfo.processInfo.systemUptime - start, limit: limit)
         }
         refresh = ticker
         RunLoop.main.add(ticker, forMode: .common)

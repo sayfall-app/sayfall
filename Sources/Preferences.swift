@@ -49,7 +49,8 @@ private struct PhraseEditor: View {
         let editing = rules.phrases.contains { $0.id == phrase.id }
         let cleaned = Phrase(id: phrase.id, heard: singleLine(phrase.heard),
                              written: singleLine(phrase.written), enabled: phrase.enabled)
-        let error = rules.problem(cleaned)
+        let full = !editing && rules.phrases.count >= Vocabulary.limit
+        let error = rules.problem(cleaned) ?? (full ? L("词库最多 %@ 条，请先删除一些词条。", String(Vocabulary.limit)) : nil)
         VStack(alignment: .leading, spacing: 16) {
             Text(editing ? L("编辑词条") : L("添加词条")).font(.title2.bold())
             VStack(alignment: .leading) {
@@ -84,6 +85,20 @@ private struct DictionaryPane: View {
     @State private var editor: Phrase?
     @State private var deleting: Phrase?
     @State private var query = ""
+    @State private var request: ImportRequest?
+    @State private var result: ImportResult?
+    @State private var problem: String?
+    // Building thousands of rows makes every change slow, and nobody scrolls that far.
+    private static let page = 200
+    @State private var shown = DictionaryPane.page
+
+    private func importFile() {
+        switch VocabularyFiles.open() {
+        case .success(let text)?: request = ImportRequest(file: text)
+        case .failure(let error)?: problem = error.localizedDescription
+        case nil: break
+        }
+    }
 
     var body: some View {
         let results = rules.phrases.filter { query.isEmpty || $0.heard.localizedCaseInsensitiveContains(query)
@@ -96,11 +111,30 @@ private struct DictionaryPane: View {
                 Button { query = ""; editor = Phrase(heard: "", written: "") } label: {
                     Label(L("添加词条"), systemImage: "plus")
                 }.buttonStyle(.borderedProminent)
+                Menu {
+                    Button(L("批量添加…"), systemImage: "text.badge.plus") { request = ImportRequest() }
+                    Button(L("从文件导入…"), systemImage: "square.and.arrow.down") { importFile() }
+                    Divider()
+                    Button(L("导出词库…"), systemImage: "square.and.arrow.up") { problem = VocabularyFiles.save(rules.phrases) }
+                        .disabled(rules.phrases.isEmpty)
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuIndicator(.hidden).fixedSize().accessibilityLabel(L("更多词库操作")).help(L("更多词库操作"))
+                    .sheet(item: $request) { request in ImportSheet(request: request, rules: $rules) { result = $0; query = "" } }
             }
-            Text(L("长词优先，用户词条优先于内置纠错。原文模式跳过全部替换。"))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                // Only while the import is still the latest change. Undoing it later would drop newer edits.
+                if let result, result.after == rules.phrases {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+                    Text(result.text)
+                    Button(L("撤销")) { rules.phrases = result.before; self.result = nil }.buttonStyle(.link)
+                } else {
+                    Text(L("长词优先，用户词条优先于内置纠错。原文模式跳过全部替换。")).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(L("共 %@ 条", String(results.count))).foregroundStyle(.secondary).fixedSize()
+            }
             List {
-                ForEach(results) { phrase in
+                ForEach(results.prefix(shown)) { phrase in
                     HStack(spacing: 14) {
                         Toggle(L("启用此词条"), isOn: Binding(get: { phrase.enabled }, set: { enabled in
                             if let i = rules.phrases.firstIndex(where: { $0.id == phrase.id }) {
@@ -116,10 +150,18 @@ private struct DictionaryPane: View {
                     }
                     .lineLimit(1).padding(.vertical, 5)
                 }
+                if results.count > shown {
+                    HStack {
+                        Text(L("还有 %@ 条", String(results.count - shown))).foregroundStyle(.secondary)
+                        Button(L("显示更多")) { shown += Self.page }.buttonStyle(.link)
+                    }.padding(.vertical, 5)
+                }
             }.listStyle(.bordered)
+            .onChange(of: query) { shown = Self.page }
             .overlay { if results.isEmpty { Text(query.isEmpty ? L("添加第一个词条") : L("没有匹配的词条")).foregroundStyle(.secondary) } }
         }
         .sheet(item: $editor) { phrase in PhraseEditor(phrase: phrase, rules: $rules) }
+        .alert(problem ?? "", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button(L("好")) {} }
         .alert(L("删除词条“%@”？", deleting?.heard ?? ""),
                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                presenting: deleting) { item in

@@ -173,6 +173,8 @@ final class ModelPipe {
     private let input = Pipe()
     private let output = Pipe()
     private let failure: DictationError
+    /// The last request used up its time. Asking again would only take as long again.
+    private(set) var timedOut = false
 
     init(worker: String, model: URL, message: String) throws {
         failure = DictationError(message)
@@ -202,8 +204,13 @@ final class ModelPipe {
     }
 
     func request(_ body: Data, units: Int, seconds: Double) throws -> Reply {
+        let start = ProcessInfo.processInfo.systemUptime
+        timedOut = false
         do { return try exchange(body, units: units, seconds: seconds) }
-        catch { throw failure }
+        catch {
+            timedOut = ProcessInfo.processInfo.systemUptime - start >= seconds
+            throw failure
+        }
     }
 
     private func exchange(_ body: Data, units: Int, seconds: Double) throws -> Reply {
@@ -222,12 +229,40 @@ final class ModelPipe {
     }
 }
 
+/// Keeps one worker with its model. If it is gone or fails, the same audio goes to a new one, once.
+/// The system may have ended it long ago, and the user should not have to say everything again.
 final class QwenSession {
-    private let pipe: ModelPipe
-    init(_ model: URL, message: String) throws {
-        pipe = try ModelPipe(worker: "QwenWorker", model: model, message: message)
+    private let model: URL
+    private let message: String
+    private let retries: Bool
+    private let worker: String
+    private var pipe: ModelPipe?
+
+    init(_ model: URL, message: String, retries: Bool = true, worker: String = "QwenWorker") {
+        self.model = model
+        self.message = message
+        self.retries = retries
+        self.worker = worker
     }
-    func run(_ audio: [Float]) throws -> ModelPipe.Reply {
-        try pipe.request(audio.withUnsafeBytes { Data($0) }, units: audio.count, seconds: 120)
+
+    func run(_ audio: [Float], seconds: Double? = nil) throws -> ModelPipe.Reply {
+        let body = audio.withUnsafeBytes { Data($0) }
+        let limit = seconds ?? max(120, Double(audio.count) / 16_000)
+        func attempt() throws -> ModelPipe.Reply {
+            let current = try pipe ?? ModelPipe(worker: worker, model: model, message: message)
+            pipe = current
+            return try current.request(body, units: audio.count, seconds: limit)
+        }
+        do { return try attempt() }
+        catch {
+            let slow = pipe?.timedOut ?? false
+            pipe = nil
+            guard retries, !slow, FileManager.default.fileExists(atPath: model.path) else { throw error }
+        }
+        do { return try attempt() }
+        catch {
+            pipe = nil
+            throw error
+        }
     }
 }

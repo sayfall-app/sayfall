@@ -21,6 +21,9 @@ if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--test-polis
 }
 
 // Started by the app itself, never by the user.
+if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == SoundGuard.argument {
+    SoundGuard.serve(SystemSound(), save: SoundKeeper.store(.standard))
+}
 if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == ModelTrial.argument {
     ModelTrial.serve(CommandLine.arguments[2], CommandLine.arguments[3])
 }

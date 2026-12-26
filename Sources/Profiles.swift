@@ -62,7 +62,7 @@ struct Profiles: Codable, Equatable {
         let result = try JSONDecoder().decode(Profiles.self, from: Data(contentsOf: url))
         guard Set(result.apps.map(\.id)).count == result.apps.count,
               Set(result.corrections.phrases.map(\.id)).count == result.corrections.phrases.count,
-              result.corrections.phrases.allSatisfy({ result.corrections.problem($0) == nil }) else {
+              result.corrections.sound else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return result

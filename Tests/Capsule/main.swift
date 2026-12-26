@@ -13,6 +13,13 @@ check(CapsuleLayout.clock(8.97) == "00:08")
 check(CapsuleLayout.clock(59.9) == "00:59")
 check(CapsuleLayout.clock(60) == "01:00")
 check(CapsuleLayout.clock(120) == "02:00")
+// The time left, only in the last 30 seconds of any length.
+for limit in [120.0, 180, 240, 300] {
+    check(CapsuleLayout.remaining(0, limit: limit) == nil && CapsuleLayout.remaining(limit - 30.1, limit: limit) == nil)
+    check(CapsuleLayout.remaining(limit - 30, limit: limit) == 30 && CapsuleLayout.remaining(limit - 0.2, limit: limit) == 1)
+    check(CapsuleLayout.remaining(limit, limit: limit) == 0 && CapsuleLayout.remaining(limit + 3, limit: limit) == 0)
+}
+check(CapsuleLayout.remaining(9_999, limit: .infinity) == nil)
 check(CapsuleLayout.height == 39 && CapsuleLayout.width == 284 && CapsuleLayout.extra == 0)
 // Longer mode names widen the capsule. They stay narrower than the 1.4 capsule (334).
 for titles in [["Prompt", "Writing"], ["コード"], ["Escritura"], ["Quotidien", "Rédaction"]] {
@@ -31,10 +38,10 @@ for (language, titles) in [(AppLanguage.hant, ["日常", "指令", "程式", "�
 // The longest messages still fit on a small screen, in every language.
 for language in AppLanguage.available {
     L10n.current = language
-    let long = ["录音已中断，这段没有识别，请检查麦克风后重说", "识别不完整，未粘贴，请从菜单复制上次结果", "剪贴板已改变，请从菜单复制上次结果", "没有听清，这次没有文字，请再说一次", "复制失败，请从菜单重试", "Qwen 识别失败，请检查模型或切换至 Whisper"].map { L($0) }
+    let long = ["录音已中断，这段没有识别，请检查麦克风后重说", "识别不完整，未粘贴，请从菜单复制上次结果", "剪贴板已改变，请从菜单复制上次结果", "没有听清，这次没有文字，请再说一次", "时间到，正在本机识别…", "录音中断，正在识别已录下的部分…", "录音中断，已复制录到的部分，请按 ⌘V", "复制失败，请从菜单重试", "Qwen 识别失败，请检查模型或切换至 Whisper"].map { L($0) }
         + [L("已选择“%@”模式 · 终端保持原文", InputMode.writing.title), L("已保留润色前文字") + " · " + L("输入位置变了，已复制，请按 ⌘V 粘贴"),
            L("已保留润色前文字") + " · " + L("已复制，请按 ⌘V 粘贴"),
-           L("没出现？按 ⌘V"), L("已保留润色前文字") + " · " + L("没出现？按 ⌘V")]
+           L("没出现？按 ⌘V"), L("已保留润色前文字") + " · " + L("没出现？按 ⌘V"), L("已保留润色前文字") + " · " + L("录音中断，已复制录到的部分，请按 ⌘V")]
     for text in long {
         let width = CapsuleView(frame: .zero).status(text)
         if width > 760 { print(language, Int(width), text) }
@@ -143,7 +150,7 @@ if CommandLine.arguments.contains("--hud") {
     let nowhere = Destination(focus: FocusTarget(pid: 0, bundleID: nil, trusted: false, field: nil, window: nil, role: nil,
                                                  subrole: nil, terminalField: false, selection: nil))
     func record(searching: Bool = false) {
-        hud.record(mode: .daily, target: nowhere, searching: searching, escape: true, instruction: "") { 0 }
+        hud.record(mode: .daily, target: nowhere, searching: searching, escape: true, instruction: "", limit: 120) { 0 }
     }
     record()
     let automatic = hud.panel.frame
@@ -248,9 +255,9 @@ if CommandLine.arguments.contains("--render") {
             view.appearance = NSAppearance(named:name)
             view.appearance?.performAsCurrentDrawingAppearance {
                 for row in 0..<4 {
-                    if row < 2 {
+                    if row < 2 { // The second one is about to reach its limit.
                         view.start(mode: row == 0 ? .prompt : .raw, escape:row == 0 || language == .hans, instruction:L("松开后输入"))
-                        for peak in peaks { view.advance(peak: row == 0 ? peak : 0, seconds:row == 0 ? 8 : 65) }
+                        for peak in peaks { view.advance(peak: row == 0 ? peak : 0, seconds:row == 0 ? 8 : 92, limit: 120) }
                     } else {
                         _ = view.status(row == 2 ? L("正在本机识别…") : L("没出现？按 ⌘V"))
                     }

@@ -54,6 +54,53 @@ struct Phrase: Codable, Identifiable, Equatable {
     var enabled = true
 }
 
+/// Rules out most dictionary entries for a text without searching for each of them.
+/// It only looks at how an entry starts, so it may say yes too often but never no by mistake.
+struct TermFilter {
+    private var singles = Set<UInt32>()
+    private var pairs = Set<UInt64>()
+
+    init(_ text: String) {
+        // One character can be stored in several ways, such as é in one piece or as e with an accent.
+        // Ignoring case also makes ß match ss.
+        for form in [text, text.precomposedStringWithCanonicalMapping, text.decomposedStringWithCanonicalMapping,
+                     text.uppercased(), text.folding(options: .caseInsensitive, locale: nil)] {
+            var previous: UInt32?
+            for scalar in form.unicodeScalars {
+                let value = Self.fold(scalar.value)
+                singles.insert(value)
+                if let previous { pairs.insert(UInt64(previous) << 32 | UInt64(value)) }
+                previous = value
+            }
+        }
+    }
+
+    func mayContain(_ term: String) -> Bool {
+        var scalars = term.unicodeScalars.makeIterator()
+        // Only plain letters, digits, signs and Han characters. Anything that could match in another form is searched for.
+        guard let first = scalars.next().flatMap(Self.plain) else { return true }
+        guard singles.contains(first) else { return false }
+        guard let second = scalars.next().flatMap(Self.plain) else { return true }
+        return pairs.contains(UInt64(first) << 32 | UInt64(second))
+    }
+
+    private static func plain(_ scalar: Unicode.Scalar) -> UInt32? {
+        switch scalar.value {
+        case 0x21...0x7E, 0x3400...0x4DBF, 0x4E00...0x9FFF: return fold(scalar.value)
+        default: return nil
+        }
+    }
+    /// Lowercase, with the two other characters that match K and S when case is ignored.
+    private static func fold(_ value: UInt32) -> UInt32 {
+        switch value {
+        case 0x41...0x5A: return value + 32
+        case 0x212A: return 0x6B
+        case 0x17F: return 0x73
+        default: return value
+        }
+    }
+}
+
 struct Corrections: Codable, Equatable {
     var useDictionary = true
     var smart = true
@@ -63,9 +110,21 @@ struct Corrections: Codable, Equatable {
         Phrase(heard: "派森", written: "Python")
     ]
 
-    func problem(_ phrase: Phrase) -> String? {
+    /// What is wrong with an entry on its own.
+    static func problem(_ phrase: Phrase) -> String? {
         if phrase.heard.isEmpty || phrase.written.isEmpty { return L("请填写识别词和替换文字") }
         if phrase.heard.count > 100 || phrase.written.count > 300 { return L("识别词限 100 字，替换文字限 300 字") }
+        return nil
+    }
+
+    /// Every entry is usable and none is there twice. Asking `problem` for each would compare all pairs.
+    var sound: Bool {
+        var seen = Set<String>()
+        return phrases.allSatisfy { Self.problem($0) == nil && seen.insert($0.heard.lowercased()).inserted }
+    }
+
+    func problem(_ phrase: Phrase) -> String? {
+        if let problem = Self.problem(phrase) { return problem }
         if phrases.contains(where: { $0.id != phrase.id && $0.heard.lowercased() == phrase.heard.lowercased() }) {
             return L("词库已有这个识别词，请编辑原词条")
         }
@@ -87,12 +146,12 @@ struct Corrections: Codable, Equatable {
         var reserved = IndexSet()
         var protectedEnd = false
 
-        func matches(_ pattern: String, _ replacement: String? = nil, literal: Bool = false) {
+        func matches(_ pattern: String, _ replacement: String? = nil, literal: Bool = false, where allowed: (NSRange) -> Bool = { _ in true }) {
             guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return }
             for match in re.matches(in: text, range: whole) {
                 let r = match.range
                 let span = r.location..<NSMaxRange(r)
-                guard r.length > 0, !reserved.intersects(integersIn: span) else { continue }
+                guard r.length > 0, !reserved.intersects(integersIn: span), allowed(r) else { continue }
                 reserved.insert(integersIn: span)
                 guard let replacement else {
                     if NSMaxRange(r) == whole.length { protectedEnd = true }
@@ -104,15 +163,16 @@ struct Corrections: Codable, Equatable {
         }
 
         let word = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-        let terms: [(pattern: String, output: String)] = !useDictionary ? [] :
-            phrases.filter(\.enabled).sorted(by: { $0.heard.count > $1.heard.count }).compactMap { term in
+        let filter = TermFilter(text)
+        let terms: [(pattern: String, output: String, dotted: Bool)] = !useDictionary ? [] :
+            phrases.filter { $0.enabled && filter.mayContain($0.heard) }.sorted(by: { $0.heard.count > $1.heard.count }).compactMap { term in
                 let key = singleLine(term.heard)
                 let value = singleLine(term.written)
                 guard let first = key.unicodeScalars.first, let last = key.unicodeScalars.last, !value.isEmpty,
                       text.range(of: key, options: .caseInsensitive) != nil else { return nil }
                 let left = word.contains(first) ? #"(?<![a-z0-9_])"# : ""
                 let right = word.contains(last) ? #"(?![a-z0-9_])"# : ""
-                return (left + NSRegularExpression.escapedPattern(for: key) + right, value)
+                return (left + NSRegularExpression.escapedPattern(for: key) + right, value, key.contains("."))
             }
         // Before the protected spans below, which would hold on to the dots in "O.S." and "15.2".
         // Code, paths and the user's own words still come first.
@@ -135,10 +195,28 @@ struct Corrections: Codable, Equatable {
             }
         }
 
+        // The pattern below would hold on to an entry like node.js. It may change when it stands alone,
+        // not inside code, an address, a path or a longer name such as my-node.js or node.js.map.
+        let dotted = terms.filter { $0.dotted }
+        if !dotted.isEmpty {
+            let kept = (try? NSRegularExpression(pattern: SystemVersion.untouched, options: [.caseInsensitive]))?
+                .matches(in: text, range: whole).map(\.range) ?? []
+            for term in dotted {
+                matches(#"(?<![a-z0-9_./\\@-])"# + term.pattern + #"(?![/\\@-]|\.[a-z0-9_])"#, term.output, literal: true) { range in
+                    !kept.contains { NSIntersectionRange($0, range).length > 0 }
+                }
+            }
+        }
         // Common inline code, URLs, addresses, filesystem paths and flags.
         matches(#"`[^`]*(?:`|$)|(?:[a-z]+://|www\.|(?:~|\.{1,2})?/|[a-z]:\\|--)[^\s，。！？；、]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+|[a-z0-9_.-]+/[^\s，。！？；、]+"#)
         for term in terms { matches(term.pattern, term.output, literal: true) }
         if smart {
+            for (range, output) in SpokenVersion.edits(text) {
+                let span = range.location..<NSMaxRange(range)
+                guard !reserved.intersects(integersIn: span) else { continue }
+                reserved.insert(integersIn: span)
+                edits.append(Edit(range: range, output: output))
+            }
             func term(_ pattern: String, _ output: String) {
                 matches("(?<![a-z0-9_])(?:" + pattern + ")(?![a-z0-9_])", output)
             }
@@ -218,7 +296,7 @@ enum SystemVersion {
     private static let pattern = try! NSRegularExpression(pattern:
         #"(?<![a-z0-9_.\-])(?:(mac[ ]?o[ .]{0,2}s|ipad[ ]?o[ ]?s|i[ ]?o[ ]?s|watch[ ]?os|tv[ ]?os|vision[ ]?os|windows|android|安卓)"# +
         #"|((?:m|mate?|meta?|med|麦克)[ ]?o[ .]{0,2}s))\.?[ ]*"# +
-        #"([0-9]{1,2}(?:\.[0-9]{1,2}){0,2}|[幺零一二三四五六七八九十]{1,3}(?:点[零一二三四五六七八九]{1,2})?)"# +
+        #"([0-9]{1,2}(?:\.[0-9]{1,2}){0,2}|[幺零一二三四五六七八九十]{1,3}(?:点[零一二三四五六七八九]{1,2}){0,2})"# +
         #"(?:[ ]*([及级集即]|g)?[ ]*(以上|以下))?"#, options: [.caseInsensitive])
     private static let names = ["mac": "macOS", "ipad": "iPadOS", "ios": "iOS", "watch": "watchOS", "tv": "tvOS",
                                 "vision": "visionOS", "windows": "Windows", "android": "Android", "安卓": "安卓"]
@@ -273,6 +351,44 @@ enum SystemVersion {
             number = major.reduce(0) { $0 * 10 + (values[$1] ?? 0) }
         }
         guard parts.count > 1 else { return String(number) }
-        return String(number) + "." + parts[1].map { String(values[$0] ?? 0) }.joined()
+        return ([String(number)] + parts.dropFirst().map { $0.map { String(values[$0] ?? 0) }.joined() }).joined(separator: ".")
+    }
+}
+
+/// 一点一三点零 is 1.13.0. Times and lists such as 九点十点十一点 use the same words, so this needs a reason to believe it.
+enum SpokenVersion {
+    private static let digits = "幺零〇一二三四五六七八九"
+    private static let pattern = try! NSRegularExpression(pattern:
+        "(?<![0-9.第" + digits + "十百千万两点])((?:[0-9]{1,3}|[" + digits + "十]{1,3})(?:点(?:[0-9]{1,3}|[" + digits + "十]{1,3})){2,3})" +
+        // Not when it goes on as a number, a time or a count.
+        "(?![0-9.点" + digits + "十百千万两半分刻整钟多几]|[ ]*[个人号日月年块元位次条岁度倍折])")
+    private static let named = #"(?:版本号?|version|\bv|\bip|地址)[是为叫从到 ：:]{0,3}$"#
+
+    static func edits(_ text: String) -> [(range: NSRange, output: String)] {
+        let source = text as NSString
+        return pattern.matches(in: text, range: NSRange(location: 0, length: source.length)).compactMap { match in
+            let parts = source.substring(with: match.range).components(separatedBy: "点")
+            let before = source.substring(with: NSRange(location: max(0, match.range.location - 12), length: min(12, match.range.location)))
+            guard parts.contains(where: unlikeTime) ||
+                    before.range(of: named, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+            let numbers = parts.compactMap(number)
+            return numbers.count == parts.count ? (match.range, numbers.joined(separator: ".")) : nil
+        }
+    }
+
+    /// Nobody says a time as 一三 or stops at 零. Minutes such as 零五 are common though.
+    private static func unlikeTime(_ part: String) -> Bool {
+        if ["零", "〇", "0"].contains(part) { return true }
+        return part.count > 1 && !part.contains("十") && !"零〇0123456789".contains(part.first!)
+    }
+
+    /// 十三 is 13 and so is 一三.
+    private static func number(_ part: String) -> String? {
+        if part.first!.isASCII { return part.allSatisfy(\.isASCII) ? part : nil }
+        let values: [Character: Int] = ["幺": 1, "零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        guard let ten = part.firstIndex(of: "十") else { return part.map { String(values[$0]!) }.joined() }
+        let tens = part[..<ten], ones = part[part.index(after: ten)...]
+        guard tens.count < 2, ones.count < 2, ones.first != "十", tens.first.map({ values[$0]! > 0 }) ?? true, ones.first.map({ values[$0]! > 0 }) ?? true else { return nil }
+        return String((tens.first.map { values[$0]! } ?? 1) * 10 + (ones.first.map { values[$0]! } ?? 0))
     }
 }

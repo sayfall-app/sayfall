@@ -42,6 +42,11 @@ enum CapsuleLayout {
     }
     static var width: CGFloat { ceil((grid.width + extra) * scale) }
 
+    /// Whole seconds left, only during the last 30.
+    static func remaining(_ elapsed: TimeInterval, limit: TimeInterval) -> Int? {
+        let left = limit - elapsed
+        return left > 30 ? nil : max(0, Int(left.rounded(.up)))
+    }
     static func clock(_ elapsed: TimeInterval) -> String {
         let seconds = max(0, Int(elapsed))
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
@@ -127,6 +132,7 @@ final class CapsuleView: NSView {
     private var mode: InputMode?
     private var history = LevelHistory()
     private var elapsed = "00:00"
+    private var ending = false
     private var canCancel = true
     private var message = ""
     // Small text does not shrink with the capsule: 12.5 pt for messages and 11 pt for Esc on screen.
@@ -173,6 +179,7 @@ final class CapsuleView: NSView {
         canCancel = escape
         history = LevelHistory()
         elapsed = "00:00"
+        ending = false
         spokenHelp = L("听写") + ", " + instruction + ", " + (escape ? L("Esc 取消") : L("从菜单取消"))
         setAccessibilityLabel(mode.title + ", " + spokenHelp)
         needsDisplay = true
@@ -186,10 +193,13 @@ final class CapsuleView: NSView {
         needsDisplay = true
     }
 
-    func advance(peak: Float, seconds: TimeInterval) {
+    func advance(peak: Float, seconds: TimeInterval, limit: TimeInterval = .infinity) {
         guard mode != nil else { return }
         history.push(peak)
-        elapsed = CapsuleLayout.clock(seconds)
+        // The minus sign keeps the time left apart from the time recorded.
+        let left = CapsuleLayout.remaining(seconds, limit: limit)
+        ending = left != nil
+        elapsed = left.map { "−" + CapsuleLayout.clock(TimeInterval($0)).dropFirst() } ?? CapsuleLayout.clock(seconds)
         // Only the bars and the clock change. Skip redrawing the key cap 20 times a second.
         let k = CapsuleLayout.scale
         setNeedsDisplay(NSRect(x: (115 + CapsuleLayout.extra) * k, y: 7 * k, width: 168 * k, height: 32 * k))
@@ -292,7 +302,8 @@ final class CapsuleView: NSView {
             blue.withAlphaComponent(0.72 + 0.28 * value).setFill()
             pill(NSRect(x: x, y: area.midY - height / 2, width: 2.5, height: height), 1.25).fill()
         }
-        label(elapsed, center: 250 + extra, font: .monospacedDigitSystemFont(ofSize: 15, weight: .semibold), color: ink)
+        let orange = dark ? NSColor(srgbRed: 1, green: 0.66, blue: 0.25, alpha: 1) : NSColor(srgbRed: 0.80, green: 0.36, blue: 0, alpha: 1)
+        label(elapsed, center: 250 + extra, font: .monospacedDigitSystemFont(ofSize: 15, weight: .semibold), color: ending ? orange : ink)
         let esc = pill(NSRect(x: 285 + extra, y: 13.5, width: 35, height: 19), 5)
         ink.withAlphaComponent(0.78).setStroke()
         esc.lineWidth = 1

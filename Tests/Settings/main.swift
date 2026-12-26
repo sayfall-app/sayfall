@@ -130,6 +130,46 @@ check(damaged.warning != nil)
 damaged.value.fixedMode = .raw
 check(try String(contentsOf: file, encoding: .utf8) == "damaged")
 
+// The recording length: two minutes unless chosen, never outside the choices, saved at once.
+do {
+    let usual = InputControls.store, own = MemoryDefaults(suiteName: "com.sayfall.length")!
+    defer { InputControls.store = usual }
+    InputControls.store = own
+    check(InputControls().minutes == 2)
+    for (saved, wanted) in [(3, 3), (5, 5), (1, 2), (6, 2), (-4, 2)] {
+        own.values["recordingMinutes"] = saved
+        check(InputControls().minutes == wanted)
+    }
+    let chosen = InputControls()
+    chosen.minutes = 4
+    check(own.values["recordingMinutes"] as? Int == 4 && InputControls().minutes == 4)
+}
+
+// Other sound while recording: unchanged unless chosen, saved at once, and honest about the output device.
+do {
+    struct Output: SoundDevices {
+        var level: Float?
+        func standard() -> String? { "x" }
+        func volume(_ uid: String) -> Float? { level }
+        func muted(_ uid: String) -> Bool? { nil }
+        func setVolume(_ uid: String, _ value: Float) { fatalError("The settings must not change the volume") }
+        func setMuted(_ uid: String, _ value: Bool) { fatalError("The settings must not change the volume") }
+    }
+    let usual = InputControls.store, own = MemoryDefaults(suiteName: "com.sayfall.sound")!
+    defer { InputControls.store = usual }
+    InputControls.store = own
+    let first = InputControls()
+    check(first.otherSound == .keep && first.soundAdjustable)
+    first.soundDevices = Output(level: nil)
+    first.otherSound = .lower
+    check(!first.soundAdjustable && own.values["otherSound"] as? Int == 1)
+    first.soundDevices = Output(level: 0.5)
+    first.otherSound = .mute
+    check(first.soundAdjustable && InputControls().otherSound == .mute)
+    own.values["otherSound"] = 9
+    check(InputControls().otherSound == .keep)
+}
+
 // The menu bar icon, drawn over blue. Every state keeps the cap, and a cutout shows the menu bar, not a hole.
 do {
     func pixels(_ state: MenuBarState) -> (Double, Double) -> NSColor {
@@ -227,6 +267,17 @@ for (dark, language, name) in firstLaunch ? [] : mine([(false, AppLanguage.hans,
         RunLoop.main.run(until: Date(timeIntervalSinceNow: page == .apps ? 2 : 0.5))
         check(host.fittingSize == NSSize(width: 780, height: 560))
         images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+    }
+    // Adding several entries at once, and what the import would change.
+    do {
+        let lines = "麦克布克，MacBook\n飞格玛，Figma\n派森，Python 3\n给特哈布，GitHub\n只有一半\n" + (1...30).map { "虚构词\($0)，Term \($0)" }.joined(separator: "\n")
+        for reviewing in [false, true] {
+            let sheet = NSHostingView(rootView: ImportSheet(preview: lines, reviewing: reviewing, rules: .constant(Corrections())).frame(width: 780, height: 560))
+            check(NSHostingView(rootView: ImportSheet(preview: lines, reviewing: reviewing, rules: .constant(Corrections()))).fittingSize.height <= 540)
+            window.contentView = sheet
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+        }
     }
     // The other two text processing tabs, for the added languages.
     if language != .hans {

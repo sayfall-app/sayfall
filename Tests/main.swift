@@ -61,6 +61,106 @@ own.phrases.append(Phrase(heard: "MOS十五", written: "场效应管 15"))
 check(own.process("MOS十五级以上", mode: .daily), "场效应管 15级以上")
 own.smart = false
 check(own.process("Mac OS 十五级以上", mode: .daily), "Mac OS 十五级以上")
+// Version numbers said aloud.
+for (heard, wanted) in [
+    ("版本号从一点一三点零改成一点一三点一。", "版本号从1.13.0改成1.13.1。"), ("升级到一点十三点零", "升级到1.13.0"), ("先装幺点幺三点二", "先装1.13.2"),
+    ("版本是一点二点三", "版本是1.2.3"), ("v二点十点四", "v2.10.4"), ("零点九点三", "0.9.3"), ("1点13点0", "1.13.0"), ("二点二十点零版本", "2.20.0版本"),
+    ("一九二点一六八点一点一", "192.168.1.1"), ("IP 是十点八点一点二", "IP 是10.8.1.2"), ("支持 macOS 十五点二点一以上", "支持 macOS 15.2.1 以上"), ("mac os 十五点二", "macOS 15.2")] {
+    check(plain.process(heard, mode: .daily), wanted)
+    check(plain.process(heard, mode: .coding), wanted)
+    check(plain.process(heard, mode: .raw), heard)
+}
+// Times, lists, amounts and small steps stay as they are.
+for text in ["上午九点十点十一点都行", "九点十点都可以", "三点四点五十", "七点二十到八点四十", "十一点十二点零五分", "十一点十二点零五开会", "一点一点一点地改", "一点一点一直在变",
+             "三四点五六点七八个人", "三点四五点再说", "百分之三点五", "一点二点三", "下午三点半", "八点零零开始", "第一点二点三点", "九点十点十一个人", "两点三点四点", "1点2点3", "三点一四", "九点十点十一点十二都行"] {
+    check(plain.process(text, mode: .daily), text)
+}
+// An entry with a dot works on its own, but not inside a path, an address or a longer name.
+do {
+    var dotted = Corrections()
+    dotted.phrases += [Phrase(heard: "node.js", written: "Node.js"), Phrase(heard: "3.5 模型", written: "GPT-3.5"), Phrase(heard: "一点一三点零", written: "旧版")]
+    for (heard, wanted) in [("后端用node.js，前端用 NODE.JS。", "后端用Node.js，前端用 Node.js。"), ("node.js", "Node.js"), ("用 node.js.", "用 Node.js."), ("用 3.5 模型", "用 GPT-3.5"),
+                            ("版本一点一三点零", "版本旧版")] {
+        check(dotted.process(heard, mode: .daily), wanted)
+        check(dotted.process(heard, mode: .coding), wanted)
+        check(dotted.process(heard, mode: .raw), heard)
+    }
+    for text in ["src/node.js", "`node.js`", "https://x.cn/node.js", "my-node.js", "node.js.map", "a@node.js", "x.node.js", "node.js/lib", "13.5 模型", "api.js"] {
+        check(dotted.process(text, mode: .daily), text)
+    }
+}
+
+// The quick check before searching may never rule out an entry that would match.
+for (text, term) in [("打开派森", "派森"), ("OPEN PYTHON", "python"), ("a \u{212A}ey", "key"), ("cafe\u{301}", "café"), ("café", "cafe\u{301}"),
+                     ("Stra\u{DF}e", "strasse"), ("STRASSE", "stra\u{DF}e"), ("か行", "か"), ("好", "好"), ("C++", "c++")] {
+    check(TermFilter(text).mayContain(term), true)
+}
+check(TermFilter("明天开会").mayContain("派森"), false)
+check(TermFilter("明天开会").mayContain("会开"), false)
+// A big dictionary: loads at once, finds its words and does not slow down dictation.
+do {
+    let han = Array("天地人和风云山水花鸟鱼虫春夏秋冬东西南北金木火土日月星辰江河湖海松竹梅兰")
+    func word(_ i: Int) -> String { var n = i, s = "词"; for _ in 0..<4 { s.append(han[n % han.count]); n /= han.count }; return s }
+    var big = Profiles()
+    big.corrections.phrases = (0..<Vocabulary.limit).map { Phrase(heard: word($0), written: "Term\($0)") }
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("sayfall-big-\(getpid()).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try big.write(to: file)
+    let start = ProcessInfo.processInfo.systemUptime
+    check(try Profiles.load(from: file), big)
+    check(big.corrections.process("讨论" + word(4_999) + "和" + word(7), mode: .daily), "讨论Term4999和Term7")
+    check(ProcessInfo.processInfo.systemUptime - start < 2, true)
+    big.corrections.phrases.append(Phrase(heard: word(3), written: "重复"))
+    try big.write(to: file)
+    check((try? Profiles.load(from: file)) == nil, true)
+}
+
+// The dictionary as a table.
+func read(_ text: String) -> [String] { Vocabulary.rows(text).map { "\($0.line)|\($0.heard)|\($0.written)|\($0.enabled.map { $0 ? "on" : "off" } ?? "-")" } }
+check(read("麦克布克，MacBook\n飞格玛,Figma\n诺信\tNotion"), ["1|麦克布克|MacBook|-", "2|飞格玛|Figma|-", "3|诺信|Notion|-"])
+check(read("\u{FEFF}识别到的文字,替换为,启用\r\n派森,Python,是\r\n\r\n扣得,Codex,否\r\n"), ["2|派森|Python|on", "4|扣得|Codex|off"])
+check(read("Heard text,Replace with,Enabled\na,b,yes\nc,d,0"), ["2|a|b|on", "3|c|d|off"])
+check(read("hello,Hello, world\n\"a,b\",\"say \"\"hi\"\"\"\nx,\"two\nlines\"\ny,z"), ["1|hello|Hello, world|-", "2|a,b|say \"hi\"|-", "3|x|two lines|-", "5|y|z|-"])
+check(read("只有一半\n,没有识别词\na,b,,\n\"没有结束,c\n5\" 屏幕,五寸屏"), ["1|只有一半||-", "2||没有识别词|-", "3|a|b|-", "4|\"没有结束|c|-", "5|5\" 屏幕|五寸屏|-"])
+check(read("a,b\rc,d"), ["1|a|b|-", "2|c|d|-"])
+check(read(" \n\n,,\n"), [])
+// Everything that can be saved comes back the same, in every language.
+let tricky = [Phrase(heard: "逗号，词", written: "a, b"), Phrase(heard: "\"引号\"", written: "说 \"好\""), Phrase(heard: "派森", written: "Python", enabled: false),
+              Phrase(heard: "是", written: "否"), Phrase(heard: "=1+1", written: "公式"), Phrase(heard: "a,b", written: "是")]
+for language in AppLanguage.available {
+    L10n.current = language
+    let back = Vocabulary.rows(Vocabulary.text(from: Data(Vocabulary.csv(tricky).utf8))!)
+    check(back.map(\.heard), tricky.map(\.heard)); check(back.map(\.written), tricky.map(\.written)); check(back.map(\.enabled), tricky.map(\.enabled))
+}
+L10n.current = .hans
+// Encodings that spreadsheets write, and files that are no text.
+let chinese = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+check(Vocabulary.text(from: "派森,Python".data(using: String.Encoding(rawValue: chinese))!), "派森,Python")
+check(Vocabulary.text(from: "派森\tPython".data(using: .utf16)!), "派森\tPython")
+check(Vocabulary.text(from: Data([0x50, 0x4B, 3, 4, 0, 0, 8])), nil)
+check(Vocabulary.text(from: Data()), "")
+// What an import would change.
+do {
+    let now = [Phrase(heard: "给特哈布", written: "GitHub"), Phrase(heard: "派森", written: "Python", enabled: false), Phrase(heard: "VS", written: "VS Code")]
+    let plan = Vocabulary.plan(Vocabulary.rows("麦克布克,MacBook\n派森,Python 3\n给特哈布,GitHub\n只有一半\n麦克布克,Mac\n麦克布克,MacBook\nvs,Versus,否\n飞格玛,Figma,否"), for: now)
+    check(plan.added.map(\.heard), ["麦克布克", "飞格玛"]); check(plan.added.map(\.enabled), [true, false])
+    check(plan.conflicts.map(\.now.heard), ["派森", "VS"]); check(plan.same, 2); check(plan.excess, 0)
+    check(plan.skipped.map(\.line), [4, 5]); check(plan.skipped[1].reason, "与第 1 行的识别词重复")
+    // Nothing is replaced unless chosen.
+    let kept = plan.applied(to: now, replacing: [])
+    check(kept.map(\.written), ["MacBook", "Figma", "GitHub", "Python", "VS Code"]); check(Array(kept.suffix(3)), now)
+    let changed = plan.applied(to: now, replacing: Set(now.map(\.id)))
+    check(changed.map(\.written), ["MacBook", "Figma", "GitHub", "Python 3", "Versus"])
+    check(changed.map(\.enabled), [true, false, true, false, false]) // Without a column the state stays.
+    check(changed.map(\.heard).suffix(1), ["VS"]); check(changed.suffix(3).map(\.id), now.map(\.id))
+    var rules = Corrections(); rules.phrases = changed
+    check(rules.sound, true)
+    // The limit counts what is there already. Replacing alone always fits.
+    let full = (0..<Vocabulary.limit - 1).map { Phrase(heard: "词\($0)", written: "x") }
+    check(Vocabulary.plan(Vocabulary.rows("甲,1"), for: full).excess, 0)
+    check(Vocabulary.plan(Vocabulary.rows("甲,1\n乙,2\n丙,3"), for: full).excess, 2)
+    check(Vocabulary.plan(Vocabulary.rows("词1,y"), for: full + [Phrase(heard: "满", written: "x")]).excess, 0)
+}
 print("Passed \(count) correction tests")
 
 var profiles = Profiles()
@@ -257,7 +357,7 @@ var used = Set<String>()
 var untranslated = [String]()
 // Text the recognizer, rules, polish model or terminal check needs, and language names.
 let content: Set<String> = ["日本語", "以下是简体中文的普通话，也包含 English 技术词汇。", "终端", "終端", "ターミナル", "端末", "嗯，那个我想登陆账号，就是把 git hub 上的项目下载下来，然后然后运行一下。",
-                            "今天天气很好，我们下午三点开会。", "今日は天気がいいので、午後は公園に行きます。"]
+                            "今天天气很好，我们下午三点开会。", "今日は天気がいいので、午後は公園に行きます。", "是", "否"]
 for name in try FileManager.default.contentsOfDirectory(atPath: "Sources") where name.hasSuffix(".swift") && name != "Localization.swift" {
     let code = try String(contentsOfFile: "Sources/" + name, encoding: .utf8).split(separator: "\n")
         .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")

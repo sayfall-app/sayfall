@@ -35,7 +35,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     static func copyTitle(stale: Bool) -> String { stale ? L("复制更早的结果（刚才没有识别出来）") : L("复制上次结果") }
     private var keyName: String { hotKeys.current?.name ?? L("菜单栏的听写按钮") }
 
+    private lazy var sound = SoundKeeper(defaults)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = sound // Takes back what a crash may have left behind.
         L10n.current = L10n.restore(defaults).resolved()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.menu = menu
@@ -321,12 +324,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         let mic = Microphone()
         let escape = hotKeys.armEscape()
         do {
-            try mic.start(uid: controls.uid) { [weak self, weak mic] in
+            let live = { [weak self, weak mic] in
+                guard let self, let mic, self.microphone === mic else { return }
+                self.sound.again()
+            }
+            try mic.start(uid: controls.uid, live: live) { [weak self, weak mic] in
                 guard let self, let mic, self.microphone === mic else { return }
                 self.interrupted()
             }
         } catch { discard(error.localizedDescription); return }
         microphone = mic
+        sound.begin(controls.otherSound)
         destination = target
         recordingMode = mode
         recordingSettings = settings
@@ -334,17 +342,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         let instruction: String
         if case .held = gesture.phase { instruction = L("松开后输入") }
         else { instruction = L("再按 %@ 结束", keyName) }
+        let length = TimeInterval(controls.minutes * 60)
         search = TargetSearch(target.focus, at: ProcessInfo.processInfo.systemUptime)
         hud.record(mode: mode, target: target, searching: search != nil, escape: escape,
-                   instruction: instruction) { [weak mic] in mic?.readPeak() }
+                   instruction: instruction, limit: length) { [weak mic] in mic?.readPeak() }
         if search != nil {
             let retry = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in self?.lookForTarget() }
             searchTimer = retry
             RunLoop.main.add(retry, forMode: .common)
         }
-        let limit = Timer(timeInterval: 120, repeats: false) { [weak self, weak mic] _ in
+        let limit = Timer(timeInterval: length, repeats: false) { [weak self, weak mic] _ in
             guard let self, let mic, self.microphone === mic else { return }
-            self.performAction(self.gesture.stop())
+            if self.gesture.stop() == .submit { self.finish(timeUp: true) }
         }
         timer = limit
         RunLoop.main.add(limit, forMode: .common)
@@ -383,7 +392,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         discard(L("已取消录音"))
     }
 
+    /// The microphone failed. Recognize what was recorded until then, if there is any speech.
     private func interrupted() {
+        guard let microphone, let destination else { return }
+        let clipboard = PasteBuffer.shared.stamp
+        let (samples, rate) = release(microphone, salvage: true)
+        guard Double(samples.count) > rate * 0.5, audible(samples) else { unrecognized(); return }
+        _ = gesture.cancel()
+        endSearch()
+        hotKeys.disarmEscape()
+        timer?.invalidate()
+        recognize(samples, rate: rate, into: destination, clipboard: clipboard,
+                  message: L("录音中断，正在识别已录下的部分…"), partial: true)
+    }
+
+    private func unrecognized() {
         stale = true
         discard(L("录音已中断，这段没有识别，请检查麦克风后重说"), duration: 4)
     }
@@ -394,7 +417,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         endSearch()
         hotKeys.disarmEscape()
         timer?.invalidate()
-        _ = microphone?.stop()
+        if let microphone { _ = release(microphone) }
+        sound.end()
         microphone = nil
         destination = nil
         updateIcon()
@@ -402,7 +426,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         else { hud.hideNow() }
     }
 
-    private func finish() {
+    /// Hands over the recording at once. The microphone of a headset is closed a moment later, after the sound is back.
+    private func release(_ microphone: Microphone, salvage: Bool = false) -> ([Float], Double) {
+        guard microphone.bluetooth else { return microphone.stop(salvage: salvage) }
+        let recording = microphone.stop(salvage: salvage, closes: false)
+        sound.end { microphone.closeAll() }
+        return recording
+    }
+
+    private func finish(timeUp: Bool = false) {
         if search != nil { lookForTarget() } // A short phrase can end before the next retry.
         endSearch()
         guard let microphone, let destination else { return }
@@ -410,12 +442,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
         timer?.invalidate()
         guard microphone.connected else { interrupted(); return }
         let clipboard = PasteBuffer.shared.stamp
-        let (samples, rate) = microphone.stop()
+        let (samples, rate) = release(microphone)
+        recognize(samples, rate: rate, into: destination, clipboard: clipboard,
+                  message: timeUp ? L("时间到，正在本机识别…") : L("正在本机识别…"), partial: false)
+    }
+
+    /// `partial`: the recording broke off, so the text is copied and never pasted.
+    private func recognize(_ samples: [Float], rate: Double, into destination: Destination, clipboard: Int,
+                           message: String, partial: Bool) {
+        sound.end()
         self.microphone = nil
         self.destination = nil
         busy = true
         updateIcon()
-        hud.show(L("正在本机识别…"))
+        hud.show(message)
         let selected = controls.model
         let lang = InputControls.languages[controls.language].1
         let mode = recordingMode
@@ -445,6 +485,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                     lastRaw = raw
                     last = text
                     stale = false
+                    let fallback = polished.status.fallback && polished.status != .unavailable
+                    if partial {
+                        busy = false
+                        updateIcon()
+                        if let notice = copyPartial(text, clipboard: clipboard).notice(fallback: fallback) { hud.show(notice.text, duration: notice.duration) }
+                        return
+                    }
                     // Keep the partial text retrievable, but never paste it as if it were complete.
                     guard !incomplete else {
                         busy = false
@@ -456,7 +503,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                                        undisturbed: { [weak self] in self?.undisturbed ?? false }) { [self] outcome in
                         busy = false
                         updateIcon()
-                        let fallback = polished.status.fallback && polished.status != .unavailable
                         if let notice = outcome.notice(fallback: fallback, app: destination.bundleID) { hud.show(notice.text, duration: notice.duration) }
                         else { hud.dismiss() }
                     }
@@ -464,6 +510,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
                     stale = true
                     busy = false
                     updateIcon()
+                    guard !partial else { unrecognized(); return }
                     hud.show(error.localizedDescription, duration: 4)
                 }
             }
@@ -475,6 +522,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelega
     func applicationWillTerminate(_ notification: Notification) {
         controls.endInteraction()
         hotKeys.disarmEscape()
+        sound.finish()
         _ = microphone?.stop()
         worker.sync { recognizer.unload(); polisher.unload() }
     }

@@ -33,6 +33,11 @@ struct AudioInput: Identifiable, Equatable {
         return value
     }
 
+    /// Its microphone only works after the headset has left its music mode.
+    static func bluetooth(_ device: AudioDeviceID) -> Bool {
+        [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(transport(device))
+    }
+
     private static func hasInput(_ device: AudioDeviceID) -> Bool? {
         var key = property(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
         var bytes: UInt32 = 0

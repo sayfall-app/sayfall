@@ -17,7 +17,7 @@ Sayfall is a free, open-source Mac menu bar app for voice typing. Speech recogni
 - **Types where you are.** Press ⌃⌥Space in any app, speak, press again. The text is pasted into the field you started in.
 - **Quick to transcribe.** About 8 seconds of English becomes text about 0.3 seconds after you finish. This is the average with Qwen3-ASR and a synthetic voice, without polishing or pasting. The first use takes longer, and times vary with the Mac and the model.
 - **Hold to talk.** Choose Smart in the shortcut settings to hold the key while you speak. You can also set another shortcut.
-- **Learns your words.** Add names and technical terms that are often misheard to your own dictionary.
+- **Learns your words.** Add names and technical terms that are often misheard to your own dictionary, one at a time or from a spreadsheet.
 - **Fixes common slips.** Built-in rules correct technical terms, and Chinese homophones and punctuation.
 - **Polishes text if you want.** An optional local model removes some filler words and repetitions. It is designed for Chinese. For other languages, we suggest leaving it off.
 - **Adapts to each app.** Choose a different text mode for chat, code and writing.
@@ -46,7 +46,11 @@ A Mac with Apple silicon, macOS 14 or later, and 0.6 to 2.7 GB for the models. S
 3. Press ⌃⌥Space again and stay in the text field until the text appears.
 4. Read the text before you send it.
 
-One recording can last up to two minutes. If the microphone is disconnected, that recording is canceled and you can start again.
+One recording can last up to two minutes. You can raise this to five in **Settings → Audio & Dictation**. The last 30 seconds show the time left. If the microphone is disconnected, Sayfall recognizes what it recorded until then and copies the text, so you can paste it with ⌘V.
+
+To keep music out of the way, set **Other sound while recording** on the same page to Lower or Mute. It changes the system volume, so calls are affected too, and restores it when you finish. The default is No change.
+
+With the microphone of a Bluetooth headset, wait about half a second after pressing the shortcut before you speak. Music pauses briefly while the headset changes its mode. If you chose Lower or Mute, it may also be heard for a moment at the start and end.
 
 ## Text modes
 

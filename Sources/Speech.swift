@@ -3,12 +3,22 @@ import AVFoundation
 import Foundation
 
 final class Microphone {
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let lock = NSLock()
     private var buffer = CaptureBuffer()
     private var routeObserver: NSObjectProtocol?
     private var deviceUID = ""
     private var watchdog: Timer?
+    private var meterOnly = false
+    private var closed = false
+    /// Closing it sends the headset back to its music mode.
+    var bluetooth: Bool { retry.bluetooth }
+    private var retry = InputRetry(device: 0, bluetooth: false, started: 0)
+    private var reopening: Timer?
+    /// Engines that a headset stopped. Letting go of one early could send the headset back to its music mode.
+    private var stopped = [AVAudioEngine]()
+    private var disconnected: () -> Void = {}
+    private var live: (() -> Void)?
 
     func readPeak() -> Float {
         lock.lock()
@@ -16,57 +26,125 @@ final class Microphone {
         return buffer.readPeak()
     }
 
-    func start(uid: String, meterOnly: Bool = false, disconnected: @escaping () -> Void) throws {
+    /// `live`: a Bluetooth headset has finished changing to its microphone mode. Called once, on the main thread.
+    func start(uid: String, meterOnly: Bool = false, live: (() -> Void)? = nil, disconnected: @escaping () -> Void) throws {
         guard let preferred = AudioInput.current(uid) else { throw DictationError(L("未找到麦克风，请在“录音与识别”中重选")) }
+        deviceUID = uid
+        self.meterOnly = meterOnly
+        self.disconnected = disconnected
+        retry = InputRetry(device: preferred, bluetooth: AudioInput.bluetooth(preferred), started: ProcessInfo.processInfo.systemUptime)
+        self.live = retry.bluetooth ? live : nil
+        do { try open() }
+        catch {
+            guard mayReopen else { _ = stop(); throw error }
+            reopen()
+        }
+        let monitor = Timer(timeInterval: 0.6, repeats: true) { [weak self] timer in
+            guard let self, self.watchdog === timer else { timer.invalidate(); return }
+            self.check()
+            // A headset that sends pure silence until someone speaks.
+            if self.live != nil, ProcessInfo.processInfo.systemUptime - self.retry.started > 1.5, self.reopening == nil { self.nowLive() }
+        }
+        watchdog = monitor
+        RunLoop.main.add(monitor, forMode: .common)
+    }
+
+    private func open() throws {
         let input = engine.inputNode
-        if !uid.isEmpty {
-            var selected = preferred
+        if !deviceUID.isEmpty {
+            var selected = retry.device
             guard let unit = input.audioUnit,
                   AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                        &selected, UInt32(MemoryLayout.size(ofValue: selected))) == noErr else {
                 throw DictationError(L("无法使用所选麦克风，请重选"))
             }
         }
-        deviceUID = uid
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0, format.commonFormat == .pcmFormatFloat32 else {
             throw DictationError(L("请检查系统声音设置中的输入设备"))
         }
-        buffer.start(device: preferred, rate: format.sampleRate, meterOnly: meterOnly,
+        lock.lock()
+        buffer.start(device: retry.device, rate: format.sampleRate, meterOnly: meterOnly,
                      now: ProcessInfo.processInfo.systemUptime)
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] frame, _ in
+        lock.unlock()
+        // No format here: a headset may change its rate right now, and a rate that no longer fits would end the app.
+        input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self, weak engine] frame, _ in
             guard let self, let data = frame.floatChannelData?[0] else { return }
             let chunk = UnsafeBufferPointer(start: data, count: Int(frame.frameLength))
             self.lock.lock()
+            let before = self.buffer.live
             self.buffer.append(chunk, rate: frame.format.sampleRate, now: ProcessInfo.processInfo.systemUptime)
+            let first = !before && self.buffer.live
             self.lock.unlock()
+            if first {
+                DispatchQueue.main.async { [weak self, weak engine] in
+                    guard let self, self.engine === engine else { return }
+                    self.nowLive()
+                }
+            }
         }
         do { try engine.start() }
-        catch {
-            _ = stop()
-            throw DictationError(L("麦克风启动失败，请检查输入设备"))
-        }
+        catch { throw DictationError(L("麦克风启动失败，请检查输入设备")) }
         lock.lock()
         buffer.engineStarted(now: ProcessInfo.processInfo.systemUptime)
         lock.unlock()
-        guard connected else {
-            _ = stop()
-            throw DictationError(L("输入设备已变化，请重新选择麦克风"))
-        }
+        guard connected else { throw DictationError(L("输入设备已变化，请重新选择麦克风")) }
         routeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
             object: engine, queue: nil) { [weak self] _ in
             // Leave the audio engine's notification thread before touching the engine.
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.routeObserver != nil, !self.connected else { return }
-                disconnected()
+                guard let self, self.routeObserver != nil else { return }
+                self.check()
             }
         }
-        let monitor = Timer(timeInterval: 0.6, repeats: true) { [weak self] timer in
-            guard let self, self.watchdog === timer else { timer.invalidate(); return }
-            if !self.connected { disconnected() }
+    }
+
+    private func check() {
+        guard reopening == nil, !connected else { return }
+        if mayReopen { reopen() } else { disconnected() }
+    }
+
+    private var mayReopen: Bool {
+        lock.lock()
+        let recorded = buffer.recorded
+        lock.unlock()
+        return retry.allows(now: ProcessInfo.processInfo.systemUptime, device: AudioInput.current(deviceUID), recorded: recorded)
+    }
+
+    /// A new engine, since the old one may keep the format of the music mode.
+    private func reopen() {
+        close()
+        stopped.append(engine)
+        engine = AVAudioEngine()
+        let next = Timer(timeInterval: InputRetry.wait, repeats: false) { [weak self] timer in
+            guard let self, self.reopening === timer else { return }
+            self.reopening = nil
+            do { try self.open() }
+            catch { if self.mayReopen { self.reopen() } else { self.disconnected() } }
         }
-        watchdog = monitor
-        RunLoop.main.add(monitor, forMode: .common)
+        reopening = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+
+    /// May be called twice.
+    func closeAll() {
+        guard !closed else { return }
+        closed = true
+        close()
+        stopped = []
+    }
+
+    private func close() {
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
+        routeObserver = nil
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    private func nowLive() {
+        let done = live
+        live = nil
+        done?()
     }
 
     var connected: Bool {
@@ -80,16 +158,21 @@ final class Microphone {
                               selected: selected, actual: actual)
     }
 
-    func stop() -> ([Float], Double) {
-        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
-        routeObserver = nil
+    /// `salvage`: the input failed, so return what came before.
+    /// `closes`: false leaves the input open without recording. Call `closeAll` soon.
+    func stop(salvage: Bool = false, closes: Bool = true) -> ([Float], Double) {
         watchdog?.invalidate()
         watchdog = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        reopening?.invalidate()
+        reopening = nil
+        live = nil
+        // From here on nothing may open it again.
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
+        routeObserver = nil
+        if closes { closeAll() }
         lock.lock()
         defer { lock.unlock() }
-        return buffer.stop()
+        return salvage ? buffer.salvage() : buffer.stop()
     }
 }
 
@@ -140,36 +223,42 @@ final class Recognizer {
         let audio = try Self.prepare(raw, rate)
         guard model.available else { throw DictationError(L("未找到 %@，请在“模型”页下载", model.title)) }
         return try run(audio, language, model.url, whisper: model.usesWhisper,
-                       message: model == .qwen ? L("Qwen 识别失败，请检查模型或切换至 Whisper") : L("识别失败，请换一个模型"))
+                       message: model == .qwen ? L("Qwen 识别失败，请检查模型或切换至 Whisper") : L("识别失败，请换一个模型"), retries: true)
     }
     /// A file that is not part of the app yet.
     func transcribe(_ raw: [Float], rate: Double, language: String, file: URL, whisper: Bool) throws -> String {
         incomplete = false
-        return try run(Self.prepare(raw, rate), language, file, whisper: whisper, message: "")
+        return try run(Self.prepare(raw, rate), language, file, whisper: whisper, message: "", retries: false)
     }
     private static func prepare(_ raw: [Float], _ rate: Double) throws -> [Float] {
         let audio = try mono16k(raw, rate: rate)
-        guard audio.contains(where: { abs($0) > 0.004 }) else { throw NoWords() }
+        guard audible(audio) else { throw NoWords() }
         return audio
     }
 
-    private func run(_ audio: [Float], _ language: String, _ file: URL, whisper: Bool, message: String) throws -> String {
+    private func run(_ audio: [Float], _ language: String, _ file: URL, whisper: Bool, message: String, retries: Bool) throws -> String {
         if loaded != file { unload() }
         loaded = file
         if !whisper {
-            let session = try qwen ?? QwenSession(file, message: message)
+            let session = qwen ?? QwenSession(file, message: message, retries: retries)
             qwen = session
-            let reply: ModelPipe.Reply
-            do { reply = try session.run(audio) }
-            catch {
-                qwen = nil
-                throw error
-            }
+            let reply = try session.run(audio)
             let text = singleLine(reply.text)
             guard hasWords(text) else { throw NoWords() }
             incomplete = reply.incomplete
             return simplified(text)
         }
+        do { return try whisperText(audio, language, file) }
+        catch let error as DictationError {
+            guard retries else { throw error }
+            // Load the model again and try once more. Speech without words is not an error of the engine.
+            if let context { whisper_free(context) }
+            context = nil
+            return try whisperText(audio, language, file)
+        }
+    }
+
+    private func whisperText(_ audio: [Float], _ language: String, _ file: URL) throws -> String {
         if context == nil {
             context = whisper_init_from_file_with_params(file.path, whisper_context_default_params())
         }
