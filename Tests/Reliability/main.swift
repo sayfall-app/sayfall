@@ -190,6 +190,29 @@ expect(search().check(target(pid: 20), at: 101) == .missing)
 expect(search().check(target(bundle: "com.apple.Notes"), at: 101) == .missing)
 expect(search().check(target(window: "window-2"), at: 101) == .missing)
 expect(search().check(target(subrole: "AXSecureTextField"), at: 101) == .secure)
+
+// Safari, as measured: the window arrives, the input in a web page is error -25238 until it is asked for alone.
+do {
+    func failed(_ code: Int32) -> CFTypeRef {
+        var error = AXError(rawValue: code) ?? .failure
+        return withUnsafeMutableBytes(of: &error) { bytes in
+            bytes.storeBytes(of: code, as: Int32.self)
+            return AXValueCreate(.axError, bytes.baseAddress!)!
+        }
+    }
+    var asked = [String]()
+    let answer: (String) -> CFTypeRef? = { asked.append($0); return $0 == "gone" ? nil : "alone" as CFString }
+    let safari = completed(["focus": failed(-25238), "window": "w" as CFString], ask: answer)
+    expect(asked == ["focus"] && safari["focus"] as? String == "alone" && safari["window"] as? String == "w")
+    // A password field must be noticed there too.
+    expect(completed(["subrole": failed(-25238)]) { _ in kAXSecureTextFieldSubrole as CFString }["subrole"] as? String == kAXSecureTextFieldSubrole)
+    expect(completed(["gone": failed(-25238)], ask: answer)["gone"] == nil)
+    // Ordinary answers and ordinary gaps are not asked again, and a cursor position is not an error.
+    asked = []
+    var range = CFRange(location: 3, length: 0)
+    let plain = completed(["a": failed(-25212), "b": failed(-25205), "c": failed(-25204), "d": AXValueCreate(.cfRange, &range)!, "e": "x" as CFString], ask: answer)
+    expect(asked.isEmpty && plain.count == 5 && CFGetTypeID(plain["d"]!) == AXValueGetTypeID())
+}
 // A start without a window cannot prove that a later input belongs to the same place.
 expect(search(target(field: nil, window: nil)).check(target(), at: 101) == .waiting)
 expect(search(target(field: nil, window: nil)).check(target(), at: 102.5) == .missing)

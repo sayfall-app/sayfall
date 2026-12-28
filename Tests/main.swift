@@ -356,8 +356,10 @@ func hasHan(_ text: String) -> Bool { text.range(of: #"\p{Han}"#, options: .regu
 var used = Set<String>()
 var untranslated = [String]()
 // Text the recognizer, rules, polish model or terminal check needs, and language names.
-let content: Set<String> = ["日本語", "以下是简体中文的普通话，也包含 English 技术词汇。", "终端", "終端", "ターミナル", "端末", "嗯，那个我想登陆账号，就是把 git hub 上的项目下载下来，然后然后运行一下。",
-                            "今天天气很好，我们下午三点开会。", "今日は天気がいいので、午後は公園に行きます。", "是", "否"]
+let content: Set<String> = ["日本語", "的地得了着过在再是就也都还又和跟与及把被给让叫向往从到去来取用有没无不别很太更最真好坏大小多少上下里外前后左右中内这那哪个些每各第几一二三四五六七八九十两百千万年月日号点分秒天时我你您他她它们咱谁什么怎吗呢吧啊呀哦嗯说看听问想要会能可以已做作写读改加减开关打发收放拿买卖吃喝走跑坐站住进出回起行成为对错人事物本件条次位请先才只但而或如果因所将正", "以下是简体中文的普通话，也包含 English 技术词汇。", "以下是普通话的句子。", "终端", "終端", "ターミナル", "端末", "嗯，那个我想登陆账号，就是把 git hub 上的项目下载下来，然后然后运行一下。",
+                            "今天天气很好，我们下午三点开会。", "今日は天気がいいので、午後は公園に行きます。", "是", "否", "不完整",
+                            // Sent to an online model, or how it answers. "原文" is the tab in Simplified Chinese.
+                            "只回答“好”。", "这是一次连接测试。", "（这里缺一段，没有转出来）", "无", "无。", "没有", "没有。", "暂无", "暂无。", "原文"]
 for name in try FileManager.default.contentsOfDirectory(atPath: "Sources") where name.hasSuffix(".swift") && name != "Localization.swift" {
     let code = try String(contentsOfFile: "Sources/" + name, encoding: .utf8).split(separator: "\n")
         .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }.joined(separator: "\n")

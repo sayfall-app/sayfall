@@ -188,6 +188,9 @@ final class ModelPipe {
         do { try process.run() } catch { throw failure }
     }
 
+    /// From any thread. The request under way fails at once.
+    func stop() { if process.isRunning { process.terminate() } }
+
     deinit {
         try? input.fileHandleForWriting.close()
         try? output.fileHandleForReading.close()
@@ -236,7 +239,13 @@ final class QwenSession {
     private let message: String
     private let retries: Bool
     private let worker: String
-    private var pipe: ModelPipe?
+    // Set on the queue that recognizes, read by `stop` from another one.
+    private let lock = NSLock()
+    private var current: ModelPipe?
+    private var pipe: ModelPipe? {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+    }
 
     init(_ model: URL, message: String, retries: Bool = true, worker: String = "QwenWorker") {
         self.model = model
@@ -245,7 +254,12 @@ final class QwenSession {
         self.worker = worker
     }
 
-    func run(_ audio: [Float], seconds: Double? = nil) throws -> ModelPipe.Reply {
+    /// Ends the request under way. The next one starts a new worker.
+    func stop() { pipe?.stop() }
+
+    /// `retries` for this request only. A transcription and a dictation share the session, whichever came first.
+    func run(_ audio: [Float], seconds: Double? = nil, retries: Bool? = nil) throws -> ModelPipe.Reply {
+        let again = retries ?? self.retries
         let body = audio.withUnsafeBytes { Data($0) }
         let limit = seconds ?? max(120, Double(audio.count) / 16_000)
         func attempt() throws -> ModelPipe.Reply {
@@ -257,7 +271,7 @@ final class QwenSession {
         catch {
             let slow = pipe?.timedOut ?? false
             pipe = nil
-            guard retries, !slow, FileManager.default.fileExists(atPath: model.path) else { throw error }
+            guard again, !slow, FileManager.default.fileExists(atPath: model.path) else { throw error }
         }
         do { return try attempt() }
         catch {

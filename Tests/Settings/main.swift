@@ -19,12 +19,23 @@ final class MemoryDefaults: UserDefaults {
     override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     override func integer(forKey key: String) -> Int { values[key] as? Int ?? 0 }
     override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values[key] = nil }
     override func set(_ value: Bool, forKey key: String) { values[key] = value }
     override func set(_ value: Int, forKey key: String) { values[key] = value }
 }
 // Stand-in model folders with empty files of the right length. The real library is never touched.
 let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("sayfall-models-\(getpid())")
 defer { try? FileManager.default.removeItem(at: sandbox) }
+TranscriptStore.folder = sandbox.appendingPathComponent("transcripts")
+// The real keys are never touched.
+final class MemoryKeys: KeyStore {
+    var keys: [OnlineService: String] = [:]
+    func has(_ service: OnlineService) -> Bool { keys[service] != nil }
+    func read(_ service: OnlineService) -> String? { keys[service] }
+    func save(_ key: String, _ service: OnlineService) -> Bool { keys[service] = key; return true }
+    func remove(_ service: OnlineService) -> Bool { keys[service] = nil; return true }
+}
+OnlineSettings.makeKeys = { MemoryKeys() }
 func place(_ url: URL, _ size: Int64) throws {
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     precondition(FileManager.default.createFile(atPath: url.path, contents: nil))
@@ -54,6 +65,7 @@ do {
     starter.models.refresh()
     starter.endWelcome()
     check(!starter.welcome && starter.model == .whisper)
+    check(starter.transcribeModel == .whisper && fresh.values["transcribeModel"] == nil)
     check(fresh.values["model"] as? String == "whisper" && fresh.values["language"] as? Int == 4 && fresh.bool(forKey: "welcomed"))
     // Deleting the model in use falls back to the other one and keeps the saved choice.
     starter.models.remove(.whisper)
@@ -104,6 +116,38 @@ InputControls.store = upgraded
 for file in ModelFile.allCases { try place(file.sharedURL, file.size) }
 check(InputControls().language == 0 && InputControls().model == .qwen && !InputControls().welcome)
 
+// Files keep the model they had when dictation changes, and the other way round. Both choices last.
+do {
+    let one = InputControls()
+    check(one.transcribeModel == .qwen && upgraded.values["transcribeModel"] == nil)
+    one.choose(.whisper)
+    check(one.model == .whisper && one.transcribeModel == .qwen && InputControls().transcribeModel == .qwen && InputControls().model == .whisper)
+    one.chooseTranscribe(.whisper)
+    one.choose(.qwen)
+    check(one.model == .qwen && one.transcribeModel == .whisper && InputControls().transcribeModel == .whisper)
+    // A model that is gone is left without changing the choice, and one that is removed gives the choice back.
+    let own = OwnModel(name: "Files.gguf")
+    try place(own.url, 2_000_000)
+    one.refresh()
+    var changes = 0
+    one.onModelChange = { changes += 1 }
+    one.chooseTranscribe(.own(own))
+    check(one.transcribeModel == .own(own) && one.model == .qwen && changes == 0)
+    try FileManager.default.removeItem(at: own.url)
+    one.refresh()
+    check(one.transcribeModel == .qwen && upgraded.values["transcribeModel"] as? String == "own:Files.gguf")
+    try place(own.url, 2_000_000)
+    one.refresh()
+    check(one.transcribeModel == .own(own))
+    one.remove(own)
+    check(one.transcribeModel == .qwen && upgraded.values["transcribeModel"] == nil && changes == 0)
+    one.chooseTranscribe(.own(own))
+    check(one.transcribeModel == .qwen)
+    upgraded.values["transcribeModel"] = "nonsense"
+    check(InputControls().transcribeModel == .qwen)
+    for key in ["transcribeModel", "model"] { upgraded.values[key] = nil }
+}
+
 let preferences = InputPreferences(file: nil)
 preferences.value.polish.enabled.toggle()
 check(preferences.warning == nil)
@@ -124,6 +168,11 @@ let file = folder.appendingPathComponent("input.json")
 let stored = InputPreferences(file: file)
 stored.value.fixedMode = .writing
 check(InputPreferences(file: file).value.fixedMode == .writing)
+// Asking about corrected words is on, also with settings from before it existed, and stays off once turned off.
+check(stored.value.offersEntries && InputPreferences(file: file).value.offersEntries)
+check(try !String(contentsOf: file, encoding: .utf8).contains("savedOffers"))
+stored.value.offersEntries = false
+check(!InputPreferences(file: file).value.offersEntries && InputPreferences(file: file).value.fixedMode == .writing)
 try Data("damaged".utf8).write(to: file)
 let damaged = InputPreferences(file: file)
 check(damaged.warning != nil)
@@ -143,6 +192,17 @@ do {
     let chosen = InputControls()
     chosen.minutes = 4
     check(own.values["recordingMinutes"] as? Int == 4 && InputControls().minutes == 4)
+}
+
+// An entry from a transcript is written first. If that fails, it is not used either.
+do {
+    let place = folder.appendingPathComponent("add.json"), one = InputPreferences(file: place), phrase = Phrase(heard: "林月", written: "林悦")
+    check(one.add(phrase) && InputPreferences(file: place).value.corrections.phrases.first == phrase && one.value.corrections.phrases.first == phrase)
+    let before = one.value.corrections.phrases.count
+    check(!damaged.add(phrase) && !damaged.value.corrections.phrases.contains(phrase))
+    try FileManager.default.removeItem(at: place)
+    try FileManager.default.createDirectory(at: place.appendingPathComponent("x"), withIntermediateDirectories: true)
+    check(!one.add(Phrase(heard: "甲乙", written: "丙")) && one.value.corrections.phrases.count == before)
 }
 
 // Other sound while recording: unchanged unless chosen, saved at once, and honest about the output device.
@@ -201,16 +261,17 @@ let menu = NSMenu()
 App().menuNeedsUpdate(menu)
 var titles = menu.items.filter { !$0.isSeparatorItem }.map { $0.title.components(separatedBy: "\t")[0] }
 if titles.first?.hasPrefix("⚠︎") == true { titles.removeFirst() }
-check(titles == ["开始听写", "复制上次结果", "输入模式", "智能润色", "设置…", "退出 Sayfall"])
+check(titles == ["开始听写", "复制上次结果", "改正上次结果…", "打开 Sayfall…", "打开笔记…", "转录音频…", "输入模式", "智能润色", "设置…", "退出 Sayfall"])
 check(menu.items.first { $0.title.hasPrefix("输入模式") }?.submenu?.numberOfItems == 6)
 check(menu.items.first { $0.title == "复制上次结果" }?.isEnabled == false)
+check(menu.items.first { $0.title == "改正上次结果…" }?.isEnabled == false)
 check(App.copyTitle(stale: false) == "复制上次结果" && App.copyTitle(stale: true) == "复制更早的结果（刚才没有识别出来）")
-for (language, expected) in [(AppLanguage.hant, ["開始聽寫", "拷貝上次結果", "輸入模式", "智慧潤飾", "設定…", "結束 Sayfall"]),
-                             (.en, ["Start Dictation", "Copy Last Result", "Mode", "Polish Text", "Settings…", "Quit Sayfall"]),
-                             (.ja, ["音声入力を開始", "前回の結果をコピー", "入力モード", "文章の校正", "設定…", "Sayfall を終了"]),
-                             (.es, ["Iniciar dictado", "Copiar último resultado", "Modo", "Pulir texto", "Ajustes…", "Salir de Sayfall"]),
-                             (.fr, ["Démarrer la dictée", "Copier le dernier résultat", "Mode", "Retoucher le texte", "Réglages…", "Quitter Sayfall"]),
-                             (.pt, ["Iniciar ditado", "Copiar último resultado", "Modo", "Refinar texto", "Ajustes…", "Encerrar Sayfall"])] {
+for (language, expected) in [(AppLanguage.hant, ["開始聽寫", "拷貝上次結果", "改正上次結果…", "打開 Sayfall…", "打開筆記…", "轉錄音訊…", "輸入模式", "智慧潤飾", "設定…", "結束 Sayfall"]),
+                             (.en, ["Start Dictation", "Copy Last Result", "Correct Last Result…", "Open Sayfall…", "Open Notes…", "Transcribe Audio…", "Mode", "Polish Text", "Settings…", "Quit Sayfall"]),
+                             (.ja, ["音声入力を開始", "前回の結果をコピー", "前回の結果を直す…", "Sayfall を開く…", "メモを開く…", "音声の文字起こし…", "入力モード", "文章の校正", "設定…", "Sayfall を終了"]),
+                             (.es, ["Iniciar dictado", "Copiar último resultado", "Corregir último resultado…", "Abrir Sayfall…", "Abrir Notas…", "Transcribir audio…", "Modo", "Pulir texto", "Ajustes…", "Salir de Sayfall"]),
+                             (.fr, ["Démarrer la dictée", "Copier le dernier résultat", "Corriger le dernier résultat…", "Ouvrir Sayfall…", "Ouvrir Notes…", "Transcrire l’audio…", "Mode", "Retoucher le texte", "Réglages…", "Quitter Sayfall"]),
+                             (.pt, ["Iniciar ditado", "Copiar último resultado", "Corrigir último resultado…", "Abrir Sayfall…", "Abrir Notas…", "Transcrever áudio…", "Modo", "Refinar texto", "Ajustes…", "Encerrar Sayfall"])] {
     L10n.current = language
     App().menuNeedsUpdate(menu)
     var titles = menu.items.filter { !$0.isSeparatorItem }.map { $0.title.components(separatedBy: "\t")[0] }
@@ -218,6 +279,109 @@ for (language, expected) in [(AppLanguage.hant, ["開始聽寫", "拷貝上次�
     check(titles == expected)
 }
 L10n.current = .hans
+
+// Notes never touch the last dictation, whatever happens to them, and their files stay in the test folder.
+do {
+    let usual = InputControls.store, own = MemoryDefaults(suiteName: "com.sayfall.notes")!
+    defer { InputControls.store = usual }
+    InputControls.store = own
+    let app = App(), place = folder.appendingPathComponent("notes"), clipboard = NSPasteboard.general.changeCount
+    app.hud.panel.alphaValue = 0
+    app.hud.hintPanel.alphaValue = 0
+    let notes = app.controls.notes
+    func rows() -> [NSMenuItem] { app.menuNeedsUpdate(menu); return menu.items }
+    func row(_ title: String) -> NSMenuItem? { rows().first { $0.title.components(separatedBy: "\t")[0] == title } }
+    func settled() { for _ in 0..<4 { NoteFiles.shared.queue.sync {}; RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) } }
+    check(row("记一条笔记") == nil && !app.controls.showsDock && !notes.enabled && !FileManager.default.fileExists(atPath: place.path))
+    app.remember(raw: "听写甲", corrected: "听写甲。", polished: PolishResult(text: "听写甲。", status: .skipped), mode: .daily)
+    notes.onEnabled = nil
+    check(notes.enable(place) && row("记一条笔记")?.isEnabled == true)
+    // The Dock icon comes with notes and can be turned off. The choice is kept.
+    check(app.controls.showsDock)
+    app.controls.dockIcon = false
+    check(!app.controls.showsDock && own.object(forKey: "dockIcon") as? Bool == false && !InputControls().dockIcon)
+    app.controls.dockIcon = true
+    check(app.controls.showsDock)
+    // The menu bar of the Dock app. Every command reaches something, and no shortcut is used twice.
+    for language in AppLanguage.allCases {
+        L10n.current = language
+        let full = app.mainMenu(dock: true), plain = app.mainMenu(dock: false)
+        check(full.items.map(\.title) == ["Sayfall", L("文件"), L("编辑"), L("窗口")] && plain.items.map(\.title) == [L("编辑")])
+        let commands = full.items.flatMap { $0.submenu!.items }.filter { !$0.isSeparatorItem }
+        let keys = commands.map(\.keyEquivalent).filter { !$0.isEmpty }
+        check(Set(keys).count == keys.count && Set(["q", ",", "h", "w", "m", "c", "v"]).isSubset(of: keys))
+        check(commands.allSatisfy { $0.action != nil && ($0.target == nil || $0.target!.responds(to: $0.action!)) })
+    }
+    L10n.current = .hans
+    // Once in the real Dock, without taking the focus.
+    if CommandLine.arguments.contains("--notes"), !CommandLine.arguments.contains("--second") {
+        app.updateDock()
+        check(NSApp.activationPolicy() == .regular && !NSApp.isActive && NSApp.mainMenu?.numberOfItems == 4)
+        app.controls.dockIcon = false
+        app.updateDock()
+        check(NSApp.activationPolicy() == .accessory && !NSApp.isActive && NSApp.mainMenu?.numberOfItems == 1)
+        app.controls.dockIcon = true
+    }
+    let copy = { row("复制上次结果")?.isEnabled == true && row("改正上次结果…")?.isEnabled == true }
+    check(copy())
+    app.save("笔记乙", incomplete: false, folder: place, started: Date())
+    settled()
+    check(copy() && notes.drafts.isEmpty)
+    app.save("", incomplete: false, folder: place, started: Date())
+    app.save("没写完", incomplete: true, folder: place, started: Date())
+    app.save("存不上", incomplete: false, folder: folder.appendingPathComponent("nowhere"), started: Date())
+    settled()
+    // A service that fails without a model on this Mac: the recording stays in memory and can be tried again.
+    do {
+        let folders = (ModelFile.shared, ModelFile.own)
+        defer { (ModelFile.shared, ModelFile.own) = folders; app.controls.models.refresh() }
+        (ModelFile.shared, ModelFile.own) = (sandbox.appendingPathComponent("none"), sandbox.appendingPathComponent("nothing"))
+        app.controls.models.refresh()
+        let online = app.controls.online, usual = OnlineClient.speechAddress, tone = (0..<16_000).map { Float($0 % 40 < 20 ? 0.2 : -0.2) }
+        defer { OnlineClient.speechAddress = usual; app.controls.choose(nil, for: .note); app.controls.choose(nil, for: .dictation); _ = online.remove(.openai) }
+        OnlineClient.speechAddress = { _ in URL(string: "http://127.0.0.1:1/")! }
+        check(online.save("test-key-only", .openai) && !app.controls.model.available && !app.controls.canHear(.note) && rows().contains { $0.title == L("⚠︎ 需要下载语音模型…") })
+        app.controls.choose(.openai, for: .note)
+        check(app.controls.canHear(.note) && !app.controls.canHear(.dictation) && app.controls.service(for: .dictation) == nil)
+        app.controls.choose(.openai, for: .dictation)
+        check(!rows().contains { $0.title == L("⚠︎ 需要下载语音模型…") } && row("重试刚才的录音") == nil)
+        func wait() { let end = Date(timeIntervalSinceNow: 5); while app.controls.locked, Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) } }
+        let plan = App.NotePlan(folder: place, started: Date())
+        app.recognize(App.Take(samples: tone, rate: 16_000, mode: .writing, settings: Profiles(), note: plan, partial: false), note: plan, message: "")
+        check(app.controls.locked)
+        wait()
+        check(app.kept?.use == .note && row("重试刚才的录音")?.isEnabled == true && copy() && !rows().contains { $0.title.contains("OpenAI") })
+        let again = row("重试刚才的录音")!
+        _ = again.target!.perform(again.action!)
+        check(app.kept == nil && app.controls.locked)
+        wait()
+        check(app.kept?.again == true)
+        // The same for dictation, which keeps the earlier result.
+        app.recognize(App.Take(samples: tone, rate: 16_000, mode: .daily, settings: Profiles(), note: nil, partial: false), into: nil, clipboard: 0, message: "")
+        wait()
+        check(app.kept?.use == .dictation && row("复制更早的结果（刚才没有识别出来）") != nil && NSPasteboard.general.changeCount == clipboard)
+        app.remember(raw: "听写甲", corrected: "听写甲。", polished: PolishResult(text: "听写甲。", status: .skipped), mode: .daily)
+    }
+    check(copy() && notes.drafts.count == 1 && rows().contains { $0.title == "⚠︎ 有 1 条笔记没存上…" })
+    let text = try String(contentsOf: NoteFiles.url(place, NoteDate.day(Date())), encoding: .utf8)
+    check(text.contains("笔记乙") && text.contains(" · 不完整") && !text.contains("听写甲") && !text.contains("存不上"))
+    check(NSPasteboard.general.changeCount == clipboard)
+    app.hud.hideNow()
+}
+do { // Markdown: what is formatted, and what stays as typed.
+    typealias M = NoteMarkdown
+    check(M.blocks("# 一\n文字\n\n\n- 二\n  - 三\n10. 四\n#不是\n```\n# 码\n```\n~~~\n没完") ==
+          [.heading(1, "一"), .text("文字"), .space, .bullet(0, "二"), .bullet(1, "三"), .number(0, "10.", "四"), .text("#不是"), .code("```\n# 码\n```"), .code("~~~\n没完")])
+    func shown(_ text: String) -> String { String(M.inline(text).characters) }
+    check(shown("**粗**和*斜*") == "粗和斜" && M.inline("**粗**").runs.first?.inlinePresentationIntent == .stronglyEmphasized)
+    check(shown("`a*b*` ~~删~~ ``x`y``") == "a*b* 删 x`y" && M.inline("~~删~~").runs.first?.strikethroughStyle == .single)
+    for text in ["`没完 ~一~ 3~5 ~~~三~~~ <b>x</b> &amp; 5 * 3 * 2", "![图](https://example.com/a.png)", "a_b_c", "  缩进"] { check(shown(text) == text) }
+    func links(_ text: String) -> [String] { M.inline(text).runs.compactMap { $0.link?.absoluteString } }
+    check(links("[甲](https://example.com/?a=1&b=2)") == ["https://example.com/?a=1&b=2"])
+    check(links("[甲](file:///etc/hosts) [乙](javascript:alert) [丙](x-apple:y)").isEmpty)
+    let marked = M.marked(M.inline("**反**馈，反馈"), "反馈")
+    check(marked.runs.filter { $0.backgroundColor != nil }.map { String(marked[$0.range].characters) }.joined() == "反馈反馈")
+}
 
 typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
 let capture = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"), to: Capture.self)
@@ -235,6 +399,16 @@ func save(_ images: [CGImage], dark: Bool, name: String) throws {
 }
 let controls = InputControls()
 controls.key = DictationKey.presets[0]
+if CommandLine.arguments.contains("--notes") {
+    try notesPictures()
+    print("Passed \(checks) settings, menu and notes checks")
+    exit(0)
+}
+if CommandLine.arguments.contains("--transcribe") {
+    try transcribePictures()
+    print("Passed \(checks) settings, menu and transcription checks")
+    exit(0)
+}
 let firstLaunch = CommandLine.arguments.contains("--models")
 // render.sh runs the languages in two halves side by side.
 let half = CommandLine.arguments.contains("--second") ? 1 : 0
@@ -268,6 +442,67 @@ for (dark, language, name) in firstLaunch ? [] : mine([(false, AppLanguage.hans,
         check(host.fittingSize == NSSize(width: 780, height: 560))
         images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
     }
+    // Online models: two keys, a model of the user's own, and the page for a key.
+    do {
+        controls.page = .models
+        for service in OnlineService.allCases { check(controls.online.save("test-key-only", service)) }
+        controls.online.choose(OnlineModel(.openai, "gpt-6-luna"))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+        controls.page = .transcripts
+        controls.online.choose(OnlineModel(.deepseek, "deepseek-flash"))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        // Files may go to a service. The first time it is explained, and nothing changes before the user agrees.
+        do {
+            check(OnlineService.allCases.map(\.speechTitle) == ["OpenAI · gpt-transcribe", "DeepSeek ASR"])
+            let shell = window.contentView
+            window.contentView = NSHostingView(rootView: TranscriptsPane(controls: controls, models: controls.models, online: controls.online, asking: .openai).frame(width: 780, height: 560))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.8))
+            check(controls.online.listener == nil && window.attachedSheet != nil)
+            images.append(capture(.null, 8, UInt32(window.attachedSheet!.windowNumber), 1 | 8)!.takeRetainedValue())
+            window.endSheet(window.attachedSheet!)
+            window.contentView = shell
+            // The same for dictation and notes, each by itself.
+            for use in RecordingUse.allCases {
+                window.contentView = NSHostingView(rootView: Form { ListeningSections(controls: controls, models: controls.models, online: controls.online, notes: controls.notes, asking: .init(use: use, service: .openai)) }.formStyle(.grouped).frame(width: 780, height: 560))
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.8))
+                check(controls.service(for: use) == nil && window.attachedSheet != nil)
+                images.append(capture(.null, 8, UInt32(window.attachedSheet!.windowNumber), 1 | 8)!.takeRetainedValue())
+                window.endSheet(window.attachedSheet!)
+            }
+            window.contentView = shell
+            controls.choose(.openai, for: .dictation)
+            check(controls.service(for: .dictation) == .openai && controls.service(for: .note) == nil && controls.online.listener == nil)
+            // On its page this is below the fold.
+            let asks = controls.notes.onEnabled
+            controls.notes.onEnabled = nil
+            check(controls.notes.enable(sandbox.appendingPathComponent("listening")))
+            window.contentView = NSHostingView(rootView: Form { ListeningSections(controls: controls, models: controls.models, online: controls.online, notes: controls.notes) }.formStyle(.grouped).frame(width: 780, height: 560))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+            images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+            window.contentView = shell
+            controls.notes.disable()
+            controls.notes.onEnabled = asks
+            let local = controls.transcribeModel
+            controls.online.listen(.openai)
+            check(controls.online.listener == .openai && controls.transcribeModel == local && controls.model == local)
+            controls.page = .models
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+            images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+            controls.page = .transcripts
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+        }
+        images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+        for service in OnlineService.allCases {
+            let sheet = NSHostingView(rootView: KeySheet(online: controls.online, service: service).background(Color(nsColor: .windowBackgroundColor)))
+            check(sheet.fittingSize.width == 440 && sheet.fittingSize.height < 330)
+            window.contentView = NSHostingView(rootView: KeySheet(online: controls.online, service: service).background(Color(nsColor: .windowBackgroundColor)).frame(width: 780, height: 560))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+        }
+        for service in OnlineService.allCases { check(controls.online.remove(service)) }
+        check(controls.online.summary == nil && controls.online.speech == nil)
+    }
     // Adding several entries at once, and what the import would change.
     do {
         let lines = "麦克布克，MacBook\n飞格玛，Figma\n派森，Python 3\n给特哈布，GitHub\n只有一半\n" + (1...30).map { "虚构词\($0)，Term \($0)" }.joined(separator: "\n")
@@ -275,6 +510,19 @@ for (dark, language, name) in firstLaunch ? [] : mine([(false, AppLanguage.hans,
             let sheet = NSHostingView(rootView: ImportSheet(preview: lines, reviewing: reviewing, rules: .constant(Corrections())).frame(width: 780, height: 560))
             check(NSHostingView(rootView: ImportSheet(preview: lines, reviewing: reviewing, rules: .constant(Corrections()))).fittingSize.height <= 540)
             window.contentView = sheet
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
+        }
+    }
+    // Correcting the last result: before, with a new entry, and with one that replaces an existing entry.
+    do {
+        let own = InputPreferences(file: nil)
+        own.value.corrections.phrases = [Phrase(heard: "麦克布克", written: "Macbook")]
+        let raw = "用麦克布克打开塞佛的设置"
+        for edited in [nil, "用 MacBook 打开赛佛的设置"] as [String?] {
+            let view = CorrectionView(raw: raw, pasted: "用Macbook打开塞佛的设置", mode: .daily, preferences: own, edited: edited, copy: { _ in }, close: {})
+            check(NSHostingView(rootView: view).fittingSize.height <= 560)
+            window.contentView = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)).frame(width: 780, height: 560))
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
             images.append(capture(.null, 8, UInt32(window.windowNumber), 1 | 8)!.takeRetainedValue())
         }

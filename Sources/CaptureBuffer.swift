@@ -2,6 +2,10 @@ import Foundation
 
 /// Louder than the faint noise of an idle input.
 func audible(_ samples: [Float]) -> Bool { samples.contains { abs($0) > 0.004 } }
+/// Nothing was said, or nothing that can be written down. Another model would not change that.
+struct NoWords: LocalizedError {
+    var errorDescription: String? { L("没有听清，这次没有文字，请再说一次") }
+}
 
 /// A Bluetooth headset changes to its microphone mode when recording starts, and that often stops the audio engine.
 /// Opening it again at once keeps the headset in that mode. Other inputs do not get a second try.

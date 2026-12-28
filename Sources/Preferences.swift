@@ -28,6 +28,16 @@ final class InputPreferences: ObservableObject {
             problem = "input.json 无法读取，已保留原文件。本次修改不会保存。"
         }
     }
+
+    /// Writes first, so an entry that did not reach the file is not used either.
+    func add(_ phrase: Phrase) -> Bool {
+        guard !corrupt, let file else { return false }
+        var next = value
+        next.corrections.phrases.insert(phrase, at: 0)
+        do { try next.write(to: file) } catch { return false }
+        value = next
+        return true
+    }
 }
 
 private struct ModeSelector: View {
@@ -39,9 +49,13 @@ private struct ModeSelector: View {
     }
 }
 
-private struct PhraseEditor: View {
+struct PhraseEditor: View {
     @State var phrase: Phrase
     @Binding var rules: Corrections
+    /// Keeps the result instead of writing it to the dictionary.
+    var onSave: ((Phrase) -> Void)?
+    /// In a window of its own there is no sheet to dismiss.
+    var onClose: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Bool
 
@@ -66,22 +80,26 @@ private struct PhraseEditor: View {
             HStack {
                 Toggle(L("启用"), isOn: $phrase.enabled)
                 Spacer()
-                Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("取消")) { close() }.keyboardShortcut(.cancelAction)
                 Button(L("保存")) {
-                    if let i = rules.phrases.firstIndex(where: { $0.id == cleaned.id }) {
+                    if let onSave { onSave(cleaned) }
+                    else if let i = rules.phrases.firstIndex(where: { $0.id == cleaned.id }) {
                         rules.phrases[i] = cleaned
                     } else { rules.phrases.insert(cleaned, at: 0) }
-                    dismiss()
+                    close()
                 }.disabled(error != nil).keyboardShortcut(.defaultAction)
             }
         }
         .textFieldStyle(.roundedBorder).padding(24).frame(width: 410)
         .onAppear { focus = true }
     }
+
+    private func close() { if let onClose { onClose() } else { dismiss() } }
 }
 
 private struct DictionaryPane: View {
     @Binding var rules: Corrections
+    @Binding var offers: Bool
     @State private var editor: Phrase?
     @State private var deleting: Phrase?
     @State private var query = ""
@@ -120,6 +138,11 @@ private struct DictionaryPane: View {
                 } label: { Image(systemName: "ellipsis.circle") }
                     .menuIndicator(.hidden).fixedSize().accessibilityLabel(L("更多词库操作")).help(L("更多词库操作"))
                     .sheet(item: $request) { request in ImportSheet(request: request, rules: $rules) { result = $0; query = "" } }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(L("改正听错的词后，询问是否加入词库"), isOn: $offers).toggleStyle(.switch).disabled(!rules.useDictionary)
+                Text(L("粘贴后一分钟内，只读取听写的那一段和前后少量文字，在本机比对，不保存。密码框和终端不读取。"))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
                 // Only while the import is still the latest change. Undoing it later would drop newer edits.
@@ -296,10 +319,16 @@ private struct PolishPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                // Without the model the switch shows off, but the saved choice stays.
-                Toggle(L("本地智能润色"), isOn: ready ? $options.enabled : .constant(false)).toggleStyle(.switch).disabled(!ready)
+                // Without the model it shows as off, but the saved choice stays.
+                let on = ready && options.enabled
+                Text(L("润色模型"))
                 Spacer()
-                Label("Qwen3.5-2B  ·  " + L("非思考模式"), systemImage: "cpu").foregroundStyle(.secondary)
+                Menu(on ? "Qwen3.5-2B" : L("不使用")) {
+                    if ready { Toggle("Qwen3.5-2B", isOn: Binding(get: { on }, set: { _ in options.enabled = true })) }
+                    Toggle(L("不使用"), isOn: Binding(get: { !on }, set: { _ in if ready { options.enabled = false } }))
+                    Divider()
+                    Button(L("管理模型…"), action: openModels)
+                }.fixedSize().accessibilityLabel(L("润色模型") + ", " + (on ? "Qwen3.5-2B" : L("不使用")))
             }
             Text(L("先应用词库与纠错，再用本机模型整理语句。模型空闲 2 分钟后释放。"))
                 .foregroundStyle(.secondary)
@@ -381,7 +410,7 @@ struct WritingSettings: View {
             }.labelsHidden().pickerStyle(.segmented)
             Group {
                 switch tab {
-                case 0: DictionaryPane(rules: $preferences.value.corrections)
+                case 0: DictionaryPane(rules: $preferences.value.corrections, offers: $preferences.value.offersEntries)
                 case 1: CorrectionPane(rules: $preferences.value.corrections)
                 default: PolishPane(options: $preferences.value.polish, ready: polishReady, openModels: openModels)
                 }

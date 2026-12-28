@@ -71,6 +71,40 @@ struct RecordingGesture {
     }
 }
 
+/// What a recording is for. Fixed when it starts.
+enum RecordingUse: CaseIterable { case dictation, note }
+
+/// One recording at a time for two shortcuts. While one use records, the other one does nothing,
+/// and a tap on each shortcut is never a double tap.
+struct SharedGesture {
+    private var gesture = RecordingGesture()
+    private(set) var use = RecordingUse.dictation
+    var phase: RecordingGesture.Phase { gesture.phase }
+    var keyDown: Bool { gesture.keyDown }
+    var recording: Bool { gesture.recording }
+
+    /// False when the other use is recording. Each shortcut reports only real presses, so its state can start over.
+    private mutating func take(_ next: RecordingUse) -> Bool {
+        guard next != use else { return true }
+        guard !recording else { return false }
+        gesture = RecordingGesture()
+        use = next
+        return true
+    }
+    mutating func press(_ use: RecordingUse, at time: TimeInterval, smart: Bool, doubleTap: Bool) -> RecordingGesture.Action {
+        take(use) ? gesture.press(at: time, smart: smart, doubleTap: doubleTap) : .none
+    }
+    mutating func release(_ use: RecordingUse, at time: TimeInterval, doubleTap: Bool) -> RecordingGesture.Action {
+        use == self.use ? gesture.release(at: time, doubleTap: doubleTap) : .none
+    }
+    mutating func suppressUntilRelease(_ use: RecordingUse, at time: TimeInterval) {
+        if take(use) { gesture.suppressUntilRelease(at: time) }
+    }
+    mutating func menu(_ use: RecordingUse) -> RecordingGesture.Action { take(use) ? gesture.menu() : .none }
+    mutating func stop() -> RecordingGesture.Action { gesture.stop() }
+    mutating func cancel() -> RecordingGesture.Action { gesture.cancel() }
+}
+
 // When Carbon misses an up event (e.g. a modifier was lifted first), use only
 // the registered primary key. Never synthesize a release without seeing it down.
 struct ReleaseCheck {

@@ -21,7 +21,21 @@ private func attributes(_ element: AXUIElement, _ names: [String]) -> [String: C
     }
     guard status == .success,
           let values = result as? [AnyObject], values.count == names.count else { return [:] }
-    return Dictionary(uniqueKeysWithValues: zip(names, values))
+    return completed(Dictionary(uniqueKeysWithValues: zip(names, values))) { attribute(element, $0) }
+}
+
+/// Safari answers a question about several properties with an error for the input inside a web page,
+/// but tells the same property when asked for it alone. Only such errors are asked again.
+/// "Has no value", "not supported" and "no answer in time" stay as they are, so other apps cost nothing extra.
+func completed(_ values: [String: CFTypeRef], ask: (String) -> CFTypeRef?) -> [String: CFTypeRef] {
+    var values = values
+    for (name, value) in values where CFGetTypeID(value) == AXValueGetTypeID() {
+        var error = AXError.success
+        guard AXValueGetValue(value as! AXValue, .axError, &error),
+              ![.success, .noValue, .attributeUnsupported, .cannotComplete].contains(error) else { continue }
+        values[name] = ask(name)
+    }
+    return values
 }
 
 // Keep identity separate from AX lookups so focus changes can be tested without

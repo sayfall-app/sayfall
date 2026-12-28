@@ -131,9 +131,19 @@ struct Corrections: Codable, Equatable {
         return nil
     }
 
-    private struct Edit {
+    struct Edit: Equatable {
         let range: NSRange
         let output: String
+        /// The dictionary entry behind it. nil for a built-in rule.
+        var term: UUID?
+    }
+
+    /// What the dictionary alone changes in a single line, in order. The same matching as in a dictation.
+    func entries(in text: String) -> [Edit] {
+        var words = self
+        words.smart = false
+        guard useDictionary, !text.isEmpty else { return [] }
+        return words.edits(text, mode: .writing).0.sorted { $0.range.location < $1.range.location }
     }
 
     // Evaluate all patterns on the original input. Higher priority spans reserve
@@ -141,12 +151,27 @@ struct Corrections: Codable, Equatable {
     func process(_ input: String, mode: InputMode) -> String {
         let text = singleLine(input)
         guard mode != .raw, smart || useDictionary, !text.isEmpty else { return text }
+        let (edits, protectedEnd) = self.edits(text, mode: mode)
+        let result = NSMutableString(string: text)
+        for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
+            result.replaceCharacters(in: edit.range, with: edit.output)
+        }
+        var output = singleLine(result as String)
+        if output.isEmpty { return text }
+        if smart, mode == .writing, !protectedEnd, output.last?.isLetter == true,
+           output.range(of: #"\p{Han}$"#, options: .regularExpression) != nil {
+            output += Self.asks(output) ? "？" : "。"
+        }
+        return output
+    }
+
+    private func edits(_ text: String, mode: InputMode) -> ([Edit], Bool) {
         let whole = NSRange(text.startIndex..., in: text)
         var edits: [Edit] = []
         var reserved = IndexSet()
         var protectedEnd = false
 
-        func matches(_ pattern: String, _ replacement: String? = nil, literal: Bool = false, where allowed: (NSRange) -> Bool = { _ in true }) {
+        func matches(_ pattern: String, _ replacement: String? = nil, literal: Bool = false, term: UUID? = nil, where allowed: (NSRange) -> Bool = { _ in true }) {
             guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return }
             for match in re.matches(in: text, range: whole) {
                 let r = match.range
@@ -158,13 +183,13 @@ struct Corrections: Codable, Equatable {
                     continue
                 }
                 let value = literal ? replacement : re.replacementString(for: match, in: text, offset: 0, template: replacement)
-                edits.append(Edit(range: r, output: value))
+                edits.append(Edit(range: r, output: value, term: term))
             }
         }
 
         let word = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
         let filter = TermFilter(text)
-        let terms: [(pattern: String, output: String, dotted: Bool)] = !useDictionary ? [] :
+        let terms: [(pattern: String, output: String, dotted: Bool, id: UUID)] = !useDictionary ? [] :
             phrases.filter { $0.enabled && filter.mayContain($0.heard) }.sorted(by: { $0.heard.count > $1.heard.count }).compactMap { term in
                 let key = singleLine(term.heard)
                 let value = singleLine(term.written)
@@ -172,7 +197,7 @@ struct Corrections: Codable, Equatable {
                       text.range(of: key, options: .caseInsensitive) != nil else { return nil }
                 let left = word.contains(first) ? #"(?<![a-z0-9_])"# : ""
                 let right = word.contains(last) ? #"(?![a-z0-9_])"# : ""
-                return (left + NSRegularExpression.escapedPattern(for: key) + right, value, key.contains("."))
+                return (left + NSRegularExpression.escapedPattern(for: key) + right, value, key.contains("."), term.id)
             }
         // Before the protected spans below, which would hold on to the dots in "O.S." and "15.2".
         // Code, paths and the user's own words still come first.
@@ -202,14 +227,14 @@ struct Corrections: Codable, Equatable {
             let kept = (try? NSRegularExpression(pattern: SystemVersion.untouched, options: [.caseInsensitive]))?
                 .matches(in: text, range: whole).map(\.range) ?? []
             for term in dotted {
-                matches(#"(?<![a-z0-9_./\\@-])"# + term.pattern + #"(?![/\\@-]|\.[a-z0-9_])"#, term.output, literal: true) { range in
+                matches(#"(?<![a-z0-9_./\\@-])"# + term.pattern + #"(?![/\\@-]|\.[a-z0-9_])"#, term.output, literal: true, term: term.id) { range in
                     !kept.contains { NSIntersectionRange($0, range).length > 0 }
                 }
             }
         }
         // Common inline code, URLs, addresses, filesystem paths and flags.
         matches(#"`[^`]*(?:`|$)|(?:[a-z]+://|www\.|(?:~|\.{1,2})?/|[a-z]:\\|--)[^\s，。！？；、]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+|[a-z0-9_.-]+/[^\s，。！？；、]+"#)
-        for term in terms { matches(term.pattern, term.output, literal: true) }
+        for term in terms { matches(term.pattern, term.output, literal: true, term: term.id) }
         if smart {
             for (range, output) in SpokenVersion.edits(text) {
                 let span = range.location..<NSMaxRange(range)
@@ -263,17 +288,7 @@ struct Corrections: Codable, Equatable {
 
             }
         }
-        let result = NSMutableString(string: text)
-        for edit in edits.sorted(by: { $0.range.location > $1.range.location }) {
-            result.replaceCharacters(in: edit.range, with: edit.output)
-        }
-        var output = singleLine(result as String)
-        if output.isEmpty { return text }
-        if smart, mode == .writing, !protectedEnd, output.last?.isLetter == true,
-           output.range(of: #"\p{Han}$"#, options: .regularExpression) != nil {
-            output += Self.asks(output) ? "？" : "。"
-        }
-        return output
+        return (edits, protectedEnd)
     }
 
     // "我没说什么" is a statement. "有没有什么" and "为什么没说什么" are questions.

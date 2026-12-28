@@ -89,7 +89,7 @@ struct TrialPanel: View {
                 buttons {
                     cancel
                     Button(L("只添加")) { trial.add { _ in controls.models.refresh() } }
-                    Button(L("添加并使用")) { trial.add { controls.models.refresh(); controls.choose(.own($0)) } }
+                    Button(L("添加并用于听写")) { trial.add { controls.models.refresh(); controls.choose(.own($0)) } }
                         .buttonStyle(.borderedProminent).tint(accentBlue).keyboardShortcut(.defaultAction).disabled(controls.locked)
                 }
             case .failed(let url, let problem):
@@ -183,7 +183,7 @@ struct WelcomePane: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1)))
             Spacer(minLength: 10)
             HStack {
-                Label(L("只在你点“下载”后联网。听写始终在这台 Mac 上进行。"), systemImage: "lock.shield")
+                Label(L("默认在这台 Mac 上识别。只在下载模型，或你使用第三方模型时联网。"), systemImage: "lock.shield")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if !done { Button(L("稍后")) { controls.endWelcome() } }
@@ -244,56 +244,27 @@ struct WelcomePane: View {
 struct ModelsPane: View {
     @ObservedObject var controls: InputControls
     @ObservedObject var models: ModelStore
+    @ObservedObject var online: OnlineSettings
+    let polishes: Bool
     @State private var removing: ModelFile?
     @State private var leaving: OwnModel?
 
     var body: some View {
-        let shared = ModelFile.allCases.filter { $0.installed == $0.sharedURL }
         Form {
-            Section(L("语音识别（至少需要一个）")) {
-                Picker(L("你主要说什么语言？"), selection: $controls.language) {
-                    ForEach(InputControls.languageOrder, id: \.self) {
-                        Text($0 == 1 ? L("其他语言") : InputControls.languages[$0].0).tag($0)
-                    }
-                }.disabled(controls.locked)
+            Section(L("本机模型")) {
                 item(.qwen)
                 item(.whisper)
                 ForEach(models.added, id: \.name, content: item)
+                item(.polish)
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Button { controls.pickModel() } label: { Label(L("添加自己的模型…"), systemImage: "plus") }
-                            .buttonStyle(.link).disabled(controls.locked)
-                        note(L("可以用 Whisper 的 .bin 文件，或受支持的 .gguf 文件。")).font(.callout)
-                    }
+                    Button { controls.pickModel() } label: { Label(L("添加自己的模型…"), systemImage: "plus") }
+                        .buttonStyle(.link).disabled(controls.locked).help(L("可以用 Whisper 的 .bin 文件，或受支持的 .gguf 文件。"))
                     Spacer()
                     Button { NSWorkspace.shared.open(TrialPanel.supported) } label: { Image(systemName: "questionmark.circle") }
                         .buttonStyle(.borderless).help(L("查看支持的模型")).accessibilityLabel(L("查看支持的模型"))
                 }
             }
-            Section(L("智能润色（可选）")) { item(.polish) }
-            Section(L("下载与保存")) {
-                if shared.count < ModelFile.allCases.count {
-                    LabeledContent(L("保存位置")) {
-                        HStack {
-                            Text(L("应用数据文件夹")).foregroundStyle(.secondary)
-                            Button(L("在访达中显示")) {
-                                try? FileManager.default.createDirectory(at: ModelFile.own, withIntermediateDirectories: true)
-                                NSWorkspace.shared.open(ModelFile.own)
-                            }
-                        }
-                    }
-                    note(L("只在你点“下载”后联网，从 %@ 下载并自动校验。", ModelFile.hosts))
-                }
-                if !shared.isEmpty {
-                    LabeledContent(L("共享模型库")) {
-                        HStack {
-                            Text((ModelFile.shared.path as NSString).abbreviatingWithTildeInPath).foregroundStyle(.secondary)
-                            Button(L("在访达中显示")) { NSWorkspace.shared.open(ModelFile.shared) }
-                        }
-                    }
-                    note(L("这些文件与其他应用共用，Sayfall 不会移动或删除它们。"))
-                }
-            }
+            Section(L("第三方模型")) { ForEach(OnlineService.allCases) { ServiceRow(online: online, service: $0, keepsNotes: controls.notes.enabled) } }
         }.formStyle(.grouped)
         .alert(L("删除 %@？", removing?.title ?? ""), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button(L("删除"), role: .destructive) { if let removing { models.remove(removing) }; removing = nil }
@@ -303,7 +274,9 @@ struct ModelsPane: View {
             Button(L("移除"), role: .destructive) { if let leaving { controls.remove(leaving) }; leaving = nil }
             Button(L("取消"), role: .cancel) { leaving = nil }
         } message: {
-            let next = leaving.flatMap { controls.model == .own($0) ? controls.replacement(for: .own($0)) : nil }
+            let next = leaving.flatMap { own in
+                controls.model == .own(own) ? controls.replacement(for: .own(own)) : online.listener == nil && controls.transcribeModel == .own(own) ? controls.model : nil
+            }
             Text(L("只删除应用里的副本，你原来的文件不受影响。") + (next.map { "\n" + L("移除后改用 %@。", $0.title) } ?? ""))
         }
     }
@@ -312,70 +285,77 @@ struct ModelsPane: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text(model.title).font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text(L("自行添加")).font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize()
-                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.secondary.opacity(0.16), in: Capsule())
-                }
-                note(L("你添加的文件，识别效果未经 Sayfall 测试。"))
-                size(fileSize(model.size) + " · " + (model.format == .ggml ? "Whisper" : "GGUF"))
+                    Text(model.title).lineLimit(1).truncationMode(.middle)
+                    tag(L("自行添加"), .secondary)
+                }.help(L("你添加的文件，识别效果未经 Sayfall 测试。"))
+                size(L("语音识别") + " · " + fileSize(model.size) + " · " + (model.format == .ggml ? "Whisper" : "GGUF"))
             }
             Spacer(minLength: 8)
             use(.own(model))
-            Menu {
+            more {
                 Button(L("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([model.url]) }
                 Divider()
                 Button(L("移除这个模型…")) { leaving = model }.disabled(controls.locked)
-            } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(L("更多操作"))
+            }
         }
     }
-    @ViewBuilder private func use(_ model: SpeechModel) -> some View {
-        if controls.model == model { Ready(text: L("使用中")) }
-        else { Button(L("使用")) { controls.choose(model) }.disabled(controls.locked) }
+    /// Who works with it. It is chosen on the page of each job, not here.
+    private func use(_ model: SpeechModel) -> some View {
+        size(usedFor((online.service(.dictation) == nil && controls.model == model ? [L("听写")] : [])
+                     + (controls.notes.enabled && online.service(.note) == nil && controls.noteModel == model ? [L("笔记")] : [])
+                     + (online.listener == nil && controls.transcribeModel == model ? [L("音频转录")] : [])))
+    }
+    private func tag(_ text: String, _ color: Color) -> some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(color).fixedSize()
+            .padding(.horizontal, 6).padding(.vertical, 1).background(color.opacity(0.16), in: Capsule())
+    }
+    private func more(@ViewBuilder _ items: () -> some View) -> some View {
+        Menu(content: items) { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(L("更多操作"))
     }
 
     private func item(_ file: ModelFile) -> some View {
-        let state = models.state(file)
+        let state = models.state(file), shared = file.installed == file.sharedURL, kind = (file == .polish ? L("文字润色") : L("语音识别")) + " · "
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text(file.title).font(.headline)
-                    if file == controls.recommended.file {
-                        Text(L("推荐")).font(.caption.weight(.semibold)).foregroundStyle(.blue)
-                            .padding(.horizontal, 6).padding(.vertical, 1).background(.blue.opacity(0.16), in: Capsule())
-                    }
-                }
-                note(file.purpose)
+                    Text(file.title)
+                    if file == controls.recommended.file { tag(L("推荐"), .blue) }
+                }.help(file.purpose)
                 switch state {
                 case .loading(let bytes):
                     ProgressView(value: Double(bytes), total: Double(file.size)).tint(.blue)
                     size(fileSize(bytes) + " / " + fileSize(file.size) + " · " + L("来自 %@", models.source(file).host))
                 case .partial(let bytes, let problem):
                     if let problem { Problem(problem: problem).font(.callout) }
-                    size(fileSize(bytes) + " / " + fileSize(file.size))
+                    size(kind + fileSize(bytes) + " / " + fileSize(file.size))
                 case .missing(let problem?): Problem(problem: problem).font(.callout)
-                default: size(fileSize(file.size) + " · " + file.license)
+                default: size(kind + fileSize(file.size))
                 }
             }
             Spacer(minLength: 8)
             switch state {
-            case .missing(let problem): Button(problem == nil ? L("下载") : L("重新下载")) { models.download(file) }
+            case .missing(let problem): Button(problem == nil ? L("下载") : L("重新下载")) { models.download(file) }.help(L("点“下载”后从 %@ 下载并自动校验。", ModelFile.hosts))
             case .partial: Button(L("继续下载")) { models.download(file) }
             case .loading: Button(L("取消")) { models.cancel(file) }
             case .checking: ProgressView().controlSize(.small); Text(L("正在校验…")).foregroundStyle(.secondary)
             case .ready:
-                if let model = SpeechModel.builtIn.first(where: { $0.file == file }) { use(model) } else { Ready(text: L("已下载")) }
+                if let model = SpeechModel.builtIn.first(where: { $0.file == file }) { use(model) } else { size(polishes ? L("润色在用") : L("没有使用")) }
             }
-            if !state.busy, file.installed != file.sharedURL {
-                Menu {
-                    Button(L("打开下载网页")) { NSWorkspace.shared.open(models.source(file).page) }
-                    if state != .ready { Button(L("选择已有文件…")) { file.choose(models) } }
-                    if models.removable(file) {
-                        Divider()
-                        Button(L("删除下载的文件…")) { removing = file }.disabled(controls.locked)
+            if !state.busy {
+                more {
+                    if let place = file.installed { Button(L("在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([place]) } }
+                    if shared {
+                        Text(L("这些文件与其他应用共用，Sayfall 不会移动或删除它们。"))
+                    } else {
+                        Button(L("打开下载网页")) { NSWorkspace.shared.open(models.source(file).page) }
+                        if state != .ready { Button(L("选择已有文件…")) { file.choose(models) } }
+                        if models.removable(file) {
+                            Divider()
+                            Button(L("删除下载的文件…")) { removing = file }.disabled(controls.locked)
+                        }
                     }
-                } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel(L("更多操作"))
+                }
             }
         }
     }

@@ -199,10 +199,6 @@ func mono16k(_ samples: [Float], rate: Double) throws -> [Float] {
     return Array(UnsafeBufferPointer(start: output.floatChannelData![0], count: Int(output.frameLength)))
 }
 
-struct NoWords: LocalizedError {
-    var errorDescription: String? { L("没有听清，这次没有文字，请再说一次") }
-}
-
 // Keep the model warm. All access to this instance runs on one serial queue.
 final class Recognizer {
     private var context: OpaquePointer?
@@ -210,6 +206,37 @@ final class Recognizer {
     private var loaded: URL?
     // The engine stopped early on the last call. Its text must not be pasted automatically.
     private(set) var incomplete = false
+    /// A piece of a transcription, which gives way to a dictation. Read and written under the lock.
+    private final class Background {
+        private let lock = NSLock()
+        private var active = false, stopped = false
+        private var session: QwenSession?
+        func begin() { lock.withLock { active = true; stopped = false; session = nil } }
+        func use(_ next: QwenSession) { if lock.withLock({ session = next; return stopped }) { next.stop() } }
+        func end() -> Bool { lock.withLock { active = false; session = nil; return stopped } }
+        func stop() { lock.withLock { () -> QwenSession? in guard active else { return nil }; stopped = true; return session }?.stop() }
+        var ended: Bool { lock.withLock { stopped } }
+    }
+    private let background = Background()
+    struct Stopped: Error {}
+    /// From any thread. Only ends the piece of a transcription, never a dictation.
+    func stopBackground() { background.stop() }
+
+    /// One piece of a file. No second try, and not longer than needed, so a dictation never waits for that.
+    /// Throws `Stopped` when it had to give way, which says nothing about the audio.
+    func transcribe(piece audio: [Float], model: SpeechModel) throws -> (text: String, incomplete: Bool) {
+        incomplete = false
+        background.begin()
+        do {
+            let text = try run(Self.prepare(audio, Double(AudioReader.rate)), "auto", model.url, whisper: model.usesWhisper, message: Self.message(model), retries: true, piece: true)
+            guard !background.end() else { throw Stopped() }
+            return (text, incomplete)
+        } catch {
+            if background.end() { throw Stopped() }
+            throw error
+        }
+    }
+
     func unload() {
         if let context { whisper_free(context) }
         context = nil
@@ -223,7 +250,10 @@ final class Recognizer {
         let audio = try Self.prepare(raw, rate)
         guard model.available else { throw DictationError(L("未找到 %@，请在“模型”页下载", model.title)) }
         return try run(audio, language, model.url, whisper: model.usesWhisper,
-                       message: model == .qwen ? L("Qwen 识别失败，请检查模型或切换至 Whisper") : L("识别失败，请换一个模型"), retries: true)
+                       message: Self.message(model), retries: true)
+    }
+    private static func message(_ model: SpeechModel) -> String {
+        model == .qwen ? L("Qwen 识别失败，请检查模型或切换至 Whisper") : L("识别失败，请换一个模型")
     }
     /// A file that is not part of the app yet.
     func transcribe(_ raw: [Float], rate: Double, language: String, file: URL, whisper: Bool) throws -> String {
@@ -236,21 +266,22 @@ final class Recognizer {
         return audio
     }
 
-    private func run(_ audio: [Float], _ language: String, _ file: URL, whisper: Bool, message: String, retries: Bool) throws -> String {
+    private func run(_ audio: [Float], _ language: String, _ file: URL, whisper: Bool, message: String, retries: Bool, piece: Bool = false) throws -> String {
         if loaded != file { unload() }
         loaded = file
         if !whisper {
             let session = qwen ?? QwenSession(file, message: message, retries: retries)
             qwen = session
-            let reply = try session.run(audio)
+            if piece { background.use(session) }
+            let reply = try session.run(audio, seconds: piece ? 60 : nil, retries: piece ? false : nil)
             let text = singleLine(reply.text)
             guard hasWords(text) else { throw NoWords() }
             incomplete = reply.incomplete
             return simplified(text)
         }
-        do { return try whisperText(audio, language, file) }
+        do { return try whisperText(audio, language, file, piece) }
         catch let error as DictationError {
-            guard retries else { throw error }
+            guard retries, !piece else { throw error }
             // Load the model again and try once more. Speech without words is not an error of the engine.
             if let context { whisper_free(context) }
             context = nil
@@ -258,7 +289,7 @@ final class Recognizer {
         }
     }
 
-    private func whisperText(_ audio: [Float], _ language: String, _ file: URL) throws -> String {
+    private func whisperText(_ audio: [Float], _ language: String, _ file: URL, _ piece: Bool = false) throws -> String {
         if context == nil {
             context = whisper_init_from_file_with_params(file.path, whisper_context_default_params())
         }
@@ -272,8 +303,15 @@ final class Recognizer {
         options.temperature_inc = 0
         options.greedy.best_of = 1
         options.n_threads = 4
+        if piece {
+            options.abort_callback = { data in Unmanaged<Background>.fromOpaque(data!).takeUnretainedValue().ended }
+            options.abort_callback_user_data = Unmanaged.passUnretained(background).toOpaque()
+        }
+        // Whisper only writes Chinese punctuation when the prompt shows it, so a piece of a file has its language found first.
+        let language = piece && language == "auto" ? try spoken(audio, context) : language
         let status = language.withCString { lang in
-            "以下是简体中文的普通话，也包含 English 技术词汇。".withCString { prompt in
+            // The prompt for dictation made short pieces of files repeat themselves and end in broken characters.
+            (piece ? "以下是普通话的句子。" : "以下是简体中文的普通话，也包含 English 技术词汇。").withCString { prompt in
                 options.language = lang
                 options.initial_prompt = language == "zh" ? prompt : nil
                 return whisper_full(context, options, audio, Int32(audio.count))
@@ -288,9 +326,15 @@ final class Recognizer {
         text = singleLine(text)
         guard hasWords(text) else { throw NoWords() }
         if language == "zh" {
-            return simplified(text)
+            return simplified(piece ? chineseCommas(text) : text)
         }
         return text
+    }
+    private func spoken(_ audio: [Float], _ context: OpaquePointer) throws -> String {
+        guard whisper_pcm_to_mel(context, audio, Int32(audio.count), 4) == 0 else { throw DictationError(L("本地识别失败，请重试")) }
+        let id = whisper_lang_auto_detect(context, 0, 4, nil)
+        guard id >= 0, let name = whisper_lang_str(id) else { throw DictationError(L("本地识别失败，请重试")) }
+        return String(cString: name)
     }
 }
 

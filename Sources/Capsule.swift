@@ -126,15 +126,44 @@ final class HintView: NSView {
     }
 }
 
+/// A correction that could go into the dictionary, with up to two buttons and a way to close it.
+struct CapsuleOffer: Equatable {
+    enum Button: Equatable { case add, edit, undo, close }
+    var heard: String
+    var written: String
+    /// The spelling of an existing entry that is about to be replaced.
+    var replaced: String?
+    /// Already in the dictionary.
+    var done = false
+
+    var buttons: [Button] { done ? [.undo] : replaced == nil ? [.edit, .add, .close] : [.edit, .close] }
+    func title(_ button: Button) -> String {
+        switch button {
+        case .add: return L("加入词库")
+        case .edit: return replaced == nil ? L("修改") : L("修改词条")
+        case .undo: return L("撤销")
+        case .close: return "×"
+        }
+    }
+    var primary: Button? { done ? nil : replaced == nil ? .add : .edit }
+    static func short(_ text: String) -> String { text.count > 18 ? text.prefix(10) + "…" + text.suffix(6) : text }
+    var spoken: String {
+        heard + " → " + written + ", " + (done ? L("已加入词库") : buttons.filter { $0 != .close }.map(title).joined(separator: ", "))
+    }
+}
+
 // The native E design is drawn in points. No mockup screenshots are included in the bundle.
 final class CapsuleView: NSView {
     override var isFlipped: Bool { true }
     private var mode: InputMode?
+    private var note = false
     private var history = LevelHistory()
     private var elapsed = "00:00"
     private var ending = false
     private var canCancel = true
     private var message = ""
+    private(set) var offer: CapsuleOffer?
+    var onButton: ((CapsuleOffer.Button) -> Void)?
     // Small text does not shrink with the capsule: 12.5 pt for messages and 11 pt for Esc on screen.
     private let messageFont = NSFont.systemFont(ofSize: 12.5 / CapsuleLayout.scale, weight: .medium)
     private let escFont = NSFont.systemFont(ofSize: 11 / CapsuleLayout.scale, weight: .medium)
@@ -171,17 +200,20 @@ final class CapsuleView: NSView {
         guard grabbed != nil else { return }
         grabbed = nil
         if moving { moving = false; onDrag?(.ended) }
+        else if let offer, let button = button(at: convert(event.locationInWindow, from: nil), offer) { onButton?(button) }
         else if event.clickCount == 2 { onDrag?(.reset) }
     }
 
-    func start(mode: InputMode, escape: Bool, instruction: String) {
+    func start(mode: InputMode, note: Bool = false, escape: Bool, instruction: String) {
         self.mode = mode
+        self.note = note
+        offer = nil
         canCancel = escape
         history = LevelHistory()
         elapsed = "00:00"
         ending = false
-        spokenHelp = L("听写") + ", " + instruction + ", " + (escape ? L("Esc 取消") : L("从菜单取消"))
-        setAccessibilityLabel(mode.title + ", " + spokenHelp)
+        spokenHelp = (note ? L("笔记") : L("听写")) + ", " + instruction + ", " + (escape ? L("Esc 取消") : L("从菜单取消"))
+        setAccessibilityLabel(note ? spokenHelp : mode.title + ", " + spokenHelp)
         needsDisplay = true
     }
 
@@ -207,11 +239,94 @@ final class CapsuleView: NSView {
 
     func status(_ text: String) -> CGFloat {
         mode = nil
+        offer = nil
         message = text
         setAccessibilityLabel(text)
         needsDisplay = true
         let needed = (text as NSString).size(withAttributes: [.font: messageFont]).width + 88
         return max(CapsuleLayout.width, ceil(needed * CapsuleLayout.scale))
+    }
+
+    // MARK: An offer with buttons
+
+    private let termFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
+    private let buttonFont = NSFont.systemFont(ofSize: 12.5 / CapsuleLayout.scale, weight: .semibold)
+    private func wide(_ text: String, _ font: NSFont) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) }
+
+    /// Text from left to right, with the font, whether it is quiet, and whether it is crossed out.
+    private func parts(_ offer: CapsuleOffer) -> [(text: String, font: NSFont, quiet: Bool, struck: Bool)] {
+        var parts = [(CapsuleOffer.short(offer.heard), messageFont, true, false), ("→", messageFont, true, false)]
+        if let old = offer.replaced, !offer.done { parts.append((CapsuleOffer.short(old), messageFont, true, true)) }
+        parts.append((CapsuleOffer.short(offer.written), termFont, false, false))
+        if offer.done { parts.append((L("已加入词库"), messageFont, true, false)) }
+        return parts
+    }
+
+    func show(_ offer: CapsuleOffer) -> CGFloat {
+        mode = nil
+        self.offer = offer
+        setAccessibilityLabel(offer.spoken)
+        needsDisplay = true
+        let text = parts(offer).reduce(CGFloat(0)) { $0 + wide($1.text, $1.font) + 9 }
+        let buttons = offer.buttons.reduce(CGFloat(0)) { $0 + ($1 == .close ? 28 : wide(offer.title($1), buttonFont) + 31) }
+        return ceil((66 + text + 14 + buttons + 10) * CapsuleLayout.scale)
+    }
+
+    /// Button frames on the drawing grid, from the right edge.
+    private func frames(_ offer: CapsuleOffer) -> [(CapsuleOffer.Button, NSRect)] {
+        var right = area.width - 10
+        return offer.buttons.reversed().map { button in
+            let width = button == .close ? 22 : wide(offer.title(button), buttonFont) + 24
+            defer { right -= width + 7 }
+            return (button, NSRect(x: right - width, y: 9.5, width: width, height: 27))
+        }
+    }
+    private func button(at point: NSPoint, _ offer: CapsuleOffer) -> CapsuleOffer.Button? {
+        let k = CapsuleLayout.scale, spot = NSPoint(x: point.x / k, y: point.y / k)
+        return frames(offer).first { $0.1.insetBy(dx: -3, dy: -6).contains(spot) }?.0
+    }
+    /// The middle of a button in this view, for tests.
+    func center(of button: CapsuleOffer.Button) -> NSPoint? {
+        offer.flatMap { frames($0).first { $0.0 == button } }.map { NSPoint(x: $0.1.midX * CapsuleLayout.scale, y: $0.1.midY * CapsuleLayout.scale) }
+    }
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        offer.map { offer in
+            offer.buttons.map { button in
+                NSAccessibilityCustomAction(name: button == .close ? L("关闭") : offer.title(button)) { [weak self] in
+                    self?.onButton?(button)
+                    return true
+                }
+            }
+        }
+    }
+    override func resetCursorRects() {
+        guard let offer else { return }
+        let k = CapsuleLayout.scale
+        for (_, r) in frames(offer) { addCursorRect(NSRect(x: r.minX * k, y: r.minY * k, width: r.width * k, height: r.height * k), cursor: .pointingHand) }
+    }
+
+    private func draw(_ offer: CapsuleOffer, ink: NSColor) {
+        let quiet = ink.withAlphaComponent(0.62)
+        var x: CGFloat = 66
+        for part in parts(offer) {
+            let width = wide(part.text, part.font), color = part.quiet ? quiet : ink
+            label(part.text, center: x + width / 2, font: part.font, color: color)
+            if part.struck {
+                quiet.setFill()
+                NSRect(x: x - 1, y: area.midY - 0.5, width: width + 2, height: 1.2).fill()
+            }
+            x += width + 9
+        }
+        for (button, frame) in frames(offer) {
+            if button == .close {
+                label("×", center: frame.midX, font: .systemFont(ofSize: 20), color: quiet)
+                continue
+            }
+            let primary = button == offer.primary
+            (primary ? NSColor(srgbRed: 0.08, green: 0.39, blue: 1, alpha: 1) : ink.withAlphaComponent(0.09)).setFill()
+            pill(frame, 13.5).fill()
+            label(offer.title(button), center: frame.midX, font: buttonFont, color: primary ? .white : ink)
+        }
     }
 
     private func pill(_ rect: NSRect, _ radius: CGFloat) -> NSBezierPath {
@@ -288,12 +403,13 @@ final class CapsuleView: NSView {
             ink.withAlphaComponent(0.21).setFill()
             NSRect(x: 53, y: 11, width: 1, height: 24).fill()
         }
+        if let offer { draw(offer, ink: ink); return }
         guard let mode else {
             label(message, center: (area.width + 42) / 2, font: messageFont, color: ink)
             return
         }
 
-        label(mode.capsuleTitle, center: 79 + extra / 2, font: CapsuleLayout.titleFont, color: ink)
+        label(note ? L("笔记") : mode.capsuleTitle, center: 79 + extra / 2, font: CapsuleLayout.titleFont, color: ink)
         NSColor(srgbRed: 1, green: 0.28, blue: 0.27, alpha: 1).setFill()
         NSBezierPath(ovalIn: NSRect(x: 104 + extra, y: 19.5, width: 7, height: 7)).fill()
         for (i, value) in history.bars.enumerated() {

@@ -5,10 +5,10 @@ import ServiceManagement
 
 final class InputControls: ObservableObject {
     enum Page: Int, CaseIterable {
-        case general, keys, audio, models, writing, apps, help
-        var name: String { [L("通用"), L("快捷键"), L("录音与识别"), L("模型"), L("文字处理"), L("应用模式"), L("权限与帮助")][rawValue] }
+        case general, keys, audio, transcripts, writing, apps, models, help
+        var name: String { [L("通用"), L("快捷键"), L("录音与识别"), L("转录与总结"), L("文字处理"), L("应用模式"), L("模型"), L("权限与帮助")][rawValue] }
         var icon: String {
-            ["gearshape", "keyboard", "mic", "shippingbox", "text.badge.checkmark", "square.grid.2x2", "checkmark.shield"][rawValue]
+            ["gearshape", "keyboard", "mic", "waveform", "text.badge.checkmark", "square.grid.2x2", "shippingbox", "checkmark.shield"][rawValue]
         }
     }
     /// Replaced in tests.
@@ -16,6 +16,10 @@ final class InputControls: ObservableObject {
     private let defaults = InputControls.store
     let models = ModelStore()
     let trial = ModelTrial()
+    let notes = NotesModel(InputControls.store)
+    let transcribe = TranscribeModel()
+    let online = OnlineSettings(InputControls.store)
+    private(set) lazy var summaries = SummaryModel(online, transcribe)
     static var languages: [(String, String)] { [(L("简体中文"), "zh"), (L("自动检测"), "auto"), ("English", "en"),
         ("日本語", "ja"), ("Español", "es"), ("Français", "fr"), ("Português", "pt")] }
     /// Stored as an index, so new languages go to the end. Shown with automatic detection last.
@@ -35,6 +39,7 @@ final class InputControls: ObservableObject {
             L10n.current = interface.resolved()
             // These hold finished sentences in the previous language.
             keyStatus = ""
+            noteKeyStatus = ""
             audioStatus = ""
             loginError = ""
             refresh()
@@ -77,17 +82,37 @@ final class InputControls: ObservableObject {
         if soundAdjustable != can { soundAdjustable = can }
     }
     /// Whisper dropped words in long Chinese speech. For the languages it is recommended for, there is nothing better.
-    var suggestsQwen: Bool { model.usesWhisper && ["zh", "auto", "en"].contains(Self.languages[language].1) }
+    var suggestsQwen: Bool { service(for: .dictation) == nil && model.usesWhisper && ["zh", "auto", "en"].contains(Self.languages[language].1) }
     @Published var audioStatus = ""
     @Published var loginStatus = SMAppService.mainApp.status
     @Published var loginError = ""
-    @Published private(set) var capturing = false
+    @Published var noteKey: DictationKey?
+    @Published var noteKeyStatus = ""
+    /// What the button for a note in the menu and in the window does now. `blocked`: a dictation is under way.
+    enum NoteActivity { case idle, recording, busy, blocked }
+    @Published var noteActivity = NoteActivity.idle
+    /// Which shortcut the next key press replaces.
+    @Published private(set) var capturingUse: RecordingUse?
+    var capturing: Bool { capturingUse != nil }
     @Published private(set) var testing = false
     @Published private(set) var level = 0.0
     private var localEvent: Any?
     private var meter: Microphone?
     private var tick: Timer?
-    var applyKey: ((DictationKey) -> Bool)?
+    var applyKey: ((RecordingUse, DictationKey) -> Bool)?
+    /// Only used while notes are on.
+    @Published var dockIcon = InputControls.store.object(forKey: "dockIcon") as? Bool ?? true {
+        didSet { defaults.set(dockIcon, forKey: "dockIcon"); onDockChange?() }
+    }
+    /// An open window can always be found again. Otherwise the icon is for people who keep notes.
+    var windowOpen = false { didSet { if windowOpen != oldValue { onDockChange?() } } }
+    var showsDock: Bool { windowOpen || notes.enabled && dockIcon }
+    var onDockChange: (() -> Void)?
+    /// Explains notes and turns them on if the user agrees.
+    var offerNotes: (() -> Void)?
+    private func say(_ text: String, about use: RecordingUse) {
+        if use == .note { noteKeyStatus = text } else { keyStatus = text }
+    }
 
     // A missing model falls back to an installed one without changing the saved choice.
     @Published private(set) var model: SpeechModel = {
@@ -95,6 +120,22 @@ final class InputControls: ObservableObject {
         return saved.available ? saved : SpeechModel.all.first { $0.available } ?? saved
     }()
     var onModelChange: (() -> Void)?
+    /// What files are transcribed with. The same as for dictation until one of the two is changed.
+    @Published private(set) var transcribeModel = SpeechModel.qwen
+    private var transcribeChoice = SpeechModel(rawValue: InputControls.store.string(forKey: "transcribeModel") ?? "")
+    /// The same for notes.
+    @Published private(set) var noteModel = SpeechModel.qwen
+    private var noteChoice = SpeechModel(rawValue: InputControls.store.string(forKey: "noteModel") ?? "")
+    func model(for use: RecordingUse) -> SpeechModel { use == .note ? noteModel : model }
+    /// nil: on this Mac.
+    func service(for use: RecordingUse) -> OnlineService? { online.service(use.hearing) }
+    func canHear(_ use: RecordingUse) -> Bool { service(for: use) != nil || model(for: use).available }
+    func choose(_ service: OnlineService?, for use: RecordingUse) {
+        guard !locked else { return }
+        online.listen(service, for: use.hearing)
+        // Until it is needed again, the model on this Mac takes no memory.
+        if service != nil { onModelChange?() }
+    }
     @Published var language: Int = {
         let store = InputControls.store
         // Before 1.7 only Chinese was preset. Those users keep it.
@@ -118,12 +159,13 @@ final class InputControls: ObservableObject {
             self?.onModelChange?()
             self?.findModel()
         }
+        settle()
     }
     func startWelcome() { welcome = true }
     func endWelcome() {
-        welcome = false
         // Someone who brought a model wants that one.
         if model.file != nil || !model.available, recommended.available { choose(recommended) }
+        welcome = false
         markWelcomed()
         onWelcomeEnd?()
     }
@@ -138,9 +180,33 @@ final class InputControls: ObservableObject {
     }
     /// Leave a model that is gone for one that is there. The saved choice stays.
     func findModel() {
+        defer { settle() }
         guard !locked, !model.available, let next = replacement(for: model) else { return }
         model = next
         onModelChange?()
+    }
+
+    /// A missing model falls back here too, without changing the saved choice.
+    private func settle() {
+        func found(_ choice: SpeechModel?) -> SpeechModel {
+            let wanted = choice ?? model
+            return wanted.available ? wanted : model.available ? model : SpeechModel.all.first(where: \.available) ?? wanted
+        }
+        let (files, notes) = (found(transcribeChoice), found(noteChoice))
+        if transcribeModel != files { transcribeModel = files }
+        if noteModel != notes { noteModel = notes }
+    }
+    func chooseNote(_ next: SpeechModel) {
+        guard !locked, next.available else { return }
+        noteChoice = next
+        defaults.set(next.rawValue, forKey: "noteModel")
+        settle()
+    }
+    func chooseTranscribe(_ next: SpeechModel) {
+        guard next.available else { return }
+        transcribeChoice = next
+        defaults.set(next.rawValue, forKey: "transcribeModel")
+        settle()
     }
 
     /// What takes over when a model is gone. The recommended one first.
@@ -158,12 +224,25 @@ final class InputControls: ObservableObject {
             defaults.set(model.rawValue, forKey: "model")
             onModelChange?()
         }
+        if transcribeChoice == .own(own) {
+            transcribeChoice = nil
+            defaults.removeObject(forKey: "transcribeModel")
+        }
+        if noteChoice == .own(own) {
+            noteChoice = nil
+            defaults.removeObject(forKey: "noteModel")
+        }
+        settle()
     }
 
     func choose(_ next: SpeechModel) {
         guard !locked, next.available, next != model else { return }
+        // Files and notes stay with the model they had. Only dictation changes.
+        if transcribeChoice == nil, !welcome, model.available { chooseTranscribe(model) }
+        if noteChoice == nil, !welcome, model.available { chooseNote(model) }
         model = next
         defaults.set(next.rawValue, forKey: "model")
+        settle()
         onModelChange?()
     }
 
@@ -199,21 +278,21 @@ final class InputControls: ObservableObject {
         loginStatus = SMAppService.mainApp.status
     }
 
-    func capture() {
+    func capture(_ use: RecordingUse = .dictation) {
         guard !locked, !capturing, !testing else { return }
-        keyStatus = ""
-        capturing = true
+        say("", about: use)
+        capturingUse = use
         localEvent = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.capturing else { return event }
             if event.keyCode == kVK_Escape { self.endCapture(); return nil }
             guard !event.isARepeat else { return nil }
             let next = DictationKey.from(event)
             guard next.valid else {
-                self.keyStatus = L("请选择包含 ⌃、⌥ 或 ⌘ 的组合，保留 Esc 和 ⌘V。")
+                self.say(L("请选择包含 ⌃、⌥ 或 ⌘ 的组合，保留 Esc 和 ⌘V。"), about: use)
                 return nil
             }
             self.endCapture()
-            _ = self.applyKey?(next)
+            _ = self.applyKey?(use, next)
             return nil
         }
     }
@@ -221,8 +300,8 @@ final class InputControls: ObservableObject {
     func endCapture() {
         if let localEvent { NSEvent.removeMonitor(localEvent) }
         localEvent = nil
-        capturing = false
-        keyStatus = ""
+        if let use = capturingUse { say("", about: use) }
+        capturingUse = nil
     }
 
     func test() {
@@ -272,6 +351,7 @@ struct SettingsShell: View {
     @ObservedObject var preferences: InputPreferences
     @ObservedObject private var models: ModelStore
     @ObservedObject private var trial: ModelTrial
+    @ObservedObject private var notes: NotesModel
     let preview: PreviewHandler
 
     init(controls: InputControls, preferences: InputPreferences, preview: @escaping PreviewHandler) {
@@ -279,6 +359,7 @@ struct SettingsShell: View {
         self.preferences = preferences
         self.models = controls.models
         self.trial = controls.trial
+        self.notes = controls.notes
         self.preview = preview
     }
 
@@ -309,7 +390,8 @@ struct SettingsShell: View {
                 case .audio: Form { audio }.formStyle(.grouped)
                 case .writing: WritingSettings(preferences: preferences, polishReady: models.state(.polish) == .ready,
                                                       openModels: { controls.page = .models }, runPreview: preview)
-                case .models: ModelsPane(controls: controls, models: models)
+                case .models: ModelsPane(controls: controls, models: models, online: controls.online, polishes: preferences.value.polish.enabled)
+                case .transcripts: TranscriptsPane(controls: controls, models: models, online: controls.online)
                 case .apps: ApplicationPane(config: $preferences.value).padding(20)
                 case .help: Form { help }.formStyle(.grouped)
                 }
@@ -319,7 +401,7 @@ struct SettingsShell: View {
 
     private func tab(_ page: InputControls.Page) -> some View {
         let selected = page == controls.page
-        let missing = page == .models && !SpeechModel.all.contains(where: \.available)
+        let missing = page == .models && !SpeechModel.all.contains(where: \.available) && !controls.canHear(.dictation)
         let attention = missing || page == .help && !controls.ready
         return Button { controls.page = page } label: {
             HStack(spacing: 8) {
@@ -331,7 +413,7 @@ struct SettingsShell: View {
             .font(.system(size: 13, weight: selected ? .semibold : .regular))
             .foregroundStyle(selected ? Color.white : Color.primary)
             .padding(.horizontal, 9).frame(height: 32)
-            .background(selected ? Color(red: 0.09, green: 0.32, blue: 0.82) : .clear,
+            .background(selected ? selectedSetting : .clear,
                         in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
@@ -360,23 +442,47 @@ struct SettingsShell: View {
             if !controls.loginError.isEmpty { Text(controls.loginError).foregroundStyle(.orange) }
             Button(L("打开系统登录项设置…")) { SMAppService.openSystemSettingsLoginItems() }
         }
+        Section(L("笔记")) {
+            Toggle(L("使用笔记"), isOn: Binding(get: { notes.enabled }, set: { on in
+                if on { controls.offerNotes?() } else { notes.disable() }
+            }))
+            if notes.enabled, let folder = notes.folder {
+                LabeledContent(L("保存位置")) {
+                    Text(NotesModel.shown(folder)).lineLimit(1).truncationMode(.middle).help(folder.path)
+                    Button(L("更改…")) { changeNotesFolder(notes) }
+                }
+                Toggle(L("在程序坞中显示图标"), isOn: $controls.dockIcon)
+                Text(L("点图标打开 Sayfall。关掉这项后，只在窗口开着时显示图标。")).foregroundStyle(.secondary)
+                Text(L("停用笔记不会删除已有的文档。")).foregroundStyle(.secondary)
+            } else {
+                Text(L("说完存进当天的文档，不粘贴到其他应用。")).foregroundStyle(.secondary)
+            }
+        }.disabled(controls.locked)
         Section(L("本地处理")) {
-            Text(L("语音识别和文字润色均在这台 Mac 上运行。录音不写入磁盘。"))
+            Text(controls.service(for: .dictation).map { L("听写的录音发给 %@ 识别，润色在这台 Mac 上运行。录音不写入磁盘。", $0.name) } ?? L("听写的识别和润色均在这台 Mac 上运行。录音不写入磁盘。"))
             Text(L("自动粘贴会临时使用剪贴板。请在发送或执行命令前核对文字。")).foregroundStyle(.secondary)
+        }
+    }
+
+    private func shortcut(_ title: String, _ use: RecordingUse, _ key: DictationKey?, _ preset: DictationKey) -> some View {
+        let recording = controls.capturingUse == use
+        return LabeledContent(title) {
+            Text(recording ? L("请按组合键…") : key?.name ?? L("未注册")).font(.headline)
+            Button(recording ? L("取消录制") : L("重新录制")) {
+                if recording { controls.endCapture() } else { controls.capture(use) }
+            }.disabled(controls.capturing && !recording)
+            Button(L("恢复默认")) { _ = controls.applyKey?(use, preset) }.disabled(controls.capturing)
         }
     }
 
     @ViewBuilder private var keys: some View {
         Section(L("全局快捷键")) {
-            LabeledContent(L("听写快捷键")) {
-                Text(controls.capturing ? L("请按组合键…") : controls.key?.name ?? L("未注册")).font(.headline)
-                Button(controls.capturing ? L("取消录制") : L("重新录制")) {
-                    if controls.capturing { controls.endCapture() } else { controls.capture() }
-                }
-                Button(L("恢复默认")) { _ = controls.applyKey?(DictationKey.presets[0]) }
-                    .disabled(controls.capturing)
-            }
+            shortcut(L("听写快捷键"), .dictation, controls.key, DictationKey.presets[0])
             if !controls.keyStatus.isEmpty { Text(controls.keyStatus).foregroundStyle(.orange) }
+            if notes.enabled {
+                shortcut(L("笔记快捷键"), .note, controls.noteKey, DictationKey.note)
+                if !controls.noteKeyStatus.isEmpty { Text(controls.noteKeyStatus).foregroundStyle(.orange) }
+            }
             Text(controls.capturing ? L("按 Esc 放弃。建议使用两个修饰键加字母或空格。") : L("录音期间按 Esc 取消，不会提交本次内容。"))
                 .foregroundStyle(.secondary)
         }.disabled(controls.locked)
@@ -448,25 +554,15 @@ struct SettingsShell: View {
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }.disabled(controls.locked)
-        Section(L("识别")) {
-            Picker(L("识别模型"), selection: Binding(get: { controls.model }, set: controls.choose)) {
-                ForEach(SpeechModel.builtIn + controls.models.added.map(SpeechModel.own), id: \.rawValue) { model in
-                    Text(model.available ? model.title : L("%@（未找到）", model.title)).tag(model).selectionDisabled(!model.available)
-                }
-            }
-            if controls.model.usesWhisper {
-                Picker(L("识别语言"), selection: $controls.language) {
-                    ForEach(InputControls.languageOrder, id: \.self) { Text(InputControls.languages[$0].0).tag($0) }
-                }
-            } else {
-                LabeledContent(L("识别语言"), value: L("自动检测"))
-                Text(L("中文统一输出为简体，其他语言保持原样。使用 Whisper 时可以指定语言。"))
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            LabeledContent(L("模型文件")) {
-                Button(L("管理模型…")) { controls.page = .models }
-            }
-        }.disabled(controls.locked)
+        ListeningSections(controls: controls, models: models, online: controls.online, notes: notes)
+    }
+
+    /// The build number tells versions apart that were never published.
+    private static var version: String {
+        let info = Bundle.main.infoDictionary
+        guard let version = info?["CFBundleShortVersionString"] as? String else { return L("版本 %@", L("开发版")) }
+        guard let build = info?["CFBundleVersion"] as? String else { return L("版本 %@", version) }
+        return L("版本 %@（%@）", version, build)
     }
 
     @ViewBuilder private var help: some View {
@@ -475,7 +571,7 @@ struct SettingsShell: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 64, height: 64).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Sayfall").font(.title2.bold())
-                    Text(L("本地语音输入") + "  ·  " + L("版本 %@", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? L("开发版")))
+                    Text(L("本地语音输入") + "  ·  " + Self.version)
                         .foregroundStyle(.secondary)
                 }
             }

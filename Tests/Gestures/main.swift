@@ -96,4 +96,42 @@ expect(!DictationKey(code: kVK_Escape, flags: controlKey).valid)
 expect(!DictationKey(code: kVK_ANSI_A, flags: shiftKey).valid)
 expect(!DictationKey(code: kVK_Space, flags: 0).valid)
 expect(!DictationKey(code: -1, flags: -1).valid)
+
+// Two shortcuts share one recording. Whatever the other one does while it runs has no effect.
+for smart in [false, true] {
+    var shared = SharedGesture()
+    func down(_ use: RecordingUse, _ time: Double) -> RecordingGesture.Action { shared.press(use, at: time, smart: smart, doubleTap: true) }
+    func up(_ use: RecordingUse, _ time: Double) -> RecordingGesture.Action { shared.release(use, at: time, doubleTap: true) }
+    expect(down(.note, 1) == .start && shared.use == .note)
+    expect(down(.dictation, 1.1) == .none && up(.dictation, 1.2) == .none && shared.menu(.dictation) == .none)
+    expect(shared.recording && shared.use == .note)
+    if smart { expect(up(.note, 2) == .submit) } else { expect(up(.note, 2) == .none && down(.note, 3) == .submit && up(.note, 3.1) == .none) }
+    expect(!shared.recording && up(.note, 3.2) == .none && shared.stop() == .none)
+    // The other way round, ended from the menu and by the time limit while a key is held.
+    expect(down(.dictation, 4) == .start && down(.note, 4.1) == .none)
+    expect(shared.menu(.note) == .none && shared.menu(.dictation) == .submit)
+    expect(up(.note, 4.2) == .none && up(.dictation, 5) == .none)
+    expect(down(.note, 6) == .start && shared.stop() == .submit && up(.note, 8) == .none && down(.note, 9) == .start)
+    expect(shared.cancel() == .discard && up(.note, 9.5) == .none)
+    // Started from the menu, a shortcut ends only its own use.
+    expect(shared.menu(.note) == .start && down(.dictation, 10) == .none && up(.dictation, 10.1) == .none && down(.note, 11) == .submit)
+    expect(up(.note, 11.1) == .none)
+    // Pressed while something is being recognized: nothing until it is pressed again.
+    shared.suppressUntilRelease(.dictation, at: 12)
+    expect(down(.dictation, 12.1) == .none && up(.dictation, 12.2) == .none && down(.dictation, 12.3) == .start)
+    expect(shared.cancel() == .discard)
+}
+do { // A tap on each shortcut is not a double tap.
+    var shared = SharedGesture()
+    expect(shared.press(.dictation, at: 1, smart: true, doubleTap: true) == .start && shared.release(.dictation, at: 1.1, doubleTap: true) == .discard)
+    expect(shared.press(.note, at: 1.2, smart: true, doubleTap: true) == .start && shared.phase == .held(1.2))
+    expect(shared.release(.note, at: 1.3, doubleTap: true) == .discard)
+    expect(shared.press(.note, at: 1.4, smart: true, doubleTap: true) == .start && shared.phase == .continuous)
+}
+let noteKeys = MemoryDefaults(suiteName: "com.sayfall.tests")!
+expect(DictationKey.savedNote(noteKeys).name == "⌃⌥N" && !presets.contains(DictationKey.note))
+noteKeys.set(["code": kVK_ANSI_J, "flags": controlKey | cmdKey], forKey: "noteKey")
+expect(DictationKey.savedNote(noteKeys).name == "⌃⌘J" && DictationKey.saved(noteKeys) == presets[0])
+noteKeys.set(["code": kVK_Escape, "flags": controlKey], forKey: "noteKey")
+expect(DictationKey.savedNote(noteKeys) == DictationKey.note)
 print("Passed \(checks) gesture and shortcut checks")

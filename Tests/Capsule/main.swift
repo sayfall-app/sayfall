@@ -34,11 +34,14 @@ for (language, titles) in [(AppLanguage.hant, ["日常", "指令", "程式", "�
     L10n.current = language
     check(InputMode.allCases.map(\.capsuleTitle) == titles)
     check(language == .hant ? CapsuleLayout.width == 284 : CapsuleLayout.width > 284 && CapsuleLayout.width < 334)
+    // The name of a note fits into the same capsule.
+    let title = (L("笔记") as NSString).size(withAttributes: [.font: CapsuleLayout.titleFont]).width
+    check(title <= 32 + CapsuleLayout.extra)
 }
 // The longest messages still fit on a small screen, in every language.
 for language in AppLanguage.available {
     L10n.current = language
-    let long = ["录音已中断，这段没有识别，请检查麦克风后重说", "识别不完整，未粘贴，请从菜单复制上次结果", "剪贴板已改变，请从菜单复制上次结果", "没有听清，这次没有文字，请再说一次", "时间到，正在本机识别…", "录音中断，正在识别已录下的部分…", "录音中断，已复制录到的部分，请按 ⌘V", "复制失败，请从菜单重试", "Qwen 识别失败，请检查模型或切换至 Whisper"].map { L($0) }
+    let long = ["录音已中断，这段没有识别，请检查麦克风后重说", "识别不完整，未粘贴，请从菜单复制上次结果", "剪贴板已改变，请从菜单复制上次结果", "没有听清，这次没有文字，请再说一次", "时间到，正在本机识别…", "录音中断，正在识别已录下的部分…", "录音中断，已复制录到的部分，请按 ⌘V", "复制失败，请从菜单重试", "Qwen 识别失败，请检查模型或切换至 Whisper", "没有识别出来，可在菜单里重试"].map { L($0) } + [L("时间到，正在用 %@ 识别…", "DeepSeek")] + ["%@ 余额不足", "%@ 密钥无效", "连不上 %@", "%@ 没有回应", "%@ 不能使用"].flatMap { [L("%@，改用本机识别…", L($0, "DeepSeek")), L("%@，可在菜单里重试", L($0, "DeepSeek"))] }
         + [L("已选择“%@”模式 · 终端保持原文", InputMode.writing.title), L("已保留润色前文字") + " · " + L("输入位置变了，已复制，请按 ⌘V 粘贴"),
            L("已保留润色前文字") + " · " + L("已复制，请按 ⌘V 粘贴"),
            L("没出现？按 ⌘V"), L("已保留润色前文字") + " · " + L("没出现？按 ⌘V"), L("已保留润色前文字") + " · " + L("录音中断，已复制录到的部分，请按 ⌘V")]
@@ -201,6 +204,40 @@ if CommandLine.arguments.contains("--hud") {
     record(searching: true)
     check(hud.panel.frame.minY > automatic.minY)
     hud.hideNow()
+    // An offer: each button answers once, dragging does not press one, and the keyboard stays with the user.
+    var pressed = [CapsuleOffer.Button](), ended = 0
+    hud.capsule.onButton = { pressed.append($0) }
+    func press(_ button: CapsuleOffer.Button, move: CGFloat = 0) {
+        let spot = hud.capsule.convert(hud.capsule.center(of: button)!, to: nil)
+        for type in move == 0 ? [NSEvent.EventType.leftMouseDown, .leftMouseUp] : [.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+            if type == .leftMouseDragged { pointer.x += move }
+            hud.panel.sendEvent(NSEvent.mouseEvent(with: type, location: spot, modifierFlags: [], timestamp: 0,
+                windowNumber: hud.panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+    }
+    for offer in [CapsuleOffer(heard: "塞佛", written: "赛佛"), CapsuleOffer(heard: "塞佛", written: "Sayfall", replaced: "赛佛"),
+                  CapsuleOffer(heard: "塞佛", written: "赛佛", done: true)] {
+        hud.show(offer, near: nowhere, duration: 5) { ended += 1 }
+        pressed = []
+        offer.buttons.forEach { press($0) }
+        check(pressed == offer.buttons && hud.panel.isVisible)
+        send(.leftMouseDown); send(.leftMouseUp)
+        check(pressed == offer.buttons)
+        check(hud.capsule.accessibilityCustomActions()?.count == offer.buttons.count)
+    }
+    press(.undo, move: 30)
+    check(pressed == [.undo])
+    hud.capsule.pointer = { pointer }
+    send(.leftMouseDown, clicks: 2); send(.leftMouseUp, clicks: 2)
+    check(!app.isActive && !hud.panel.isKeyWindow && NSWorkspace.shared.frontmostApplication?.processIdentifier == front && ended == 0)
+    hud.show(CapsuleOffer(heard: "塞佛", written: "赛佛"), near: nowhere, duration: 0.05) { ended += 1 }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+    check(ended == 1 && !hud.panel.isVisible)
+    record()
+    check(hud.capsule.offer == nil && hud.capsule.accessibilityCustomActions() == nil && hud.panel.frame.width == 284)
+    hud.hideNow()
+    // Hiding Sayfall from its menu must not hide the capsule of the next dictation.
+    check(!hud.panel.canHide && !hud.hintPanel.canHide)
     // The system outline and shadow must follow the capsule. A window treated as a rectangle gets a
     // light frame at its corners in dark mode. Captures only our own panel, moved off screen.
     typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?

@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 struct DictationKey: Equatable {
     let code: Int
     let flags: Int
+    static let note = Self(code: kVK_ANSI_N, flags: controlKey | optionKey)
     static let presets = [
         Self(code: kVK_Space, flags: controlKey | optionKey),
         Self(code: kVK_Space, flags: controlKey | shiftKey),
@@ -50,30 +51,48 @@ struct DictationKey: Equatable {
         return Self(code: Int(event.keyCode), flags: mask)
     }
 
+    private static func stored(_ name: String, _ defaults: UserDefaults) -> Self? {
+        guard let value = defaults.dictionary(forKey: name) as? [String: Int],
+              let code = value["code"], let flags = value["flags"] else { return nil }
+        let key = Self(code: code, flags: flags)
+        return key.valid ? key : nil
+    }
+    static func savedNote(_ defaults: UserDefaults) -> Self { stored("noteKey", defaults) ?? note }
+
     static func saved(_ defaults: UserDefaults) -> Self {
-        if let value = defaults.dictionary(forKey: "dictationKey") as? [String: Int],
-           let code = value["code"], let flags = value["flags"] {
-            let key = Self(code: code, flags: flags)
-            if key.valid { return key }
-        }
+        if let key = stored("dictationKey", defaults) { return key }
         let index = defaults.integer(forKey: "shortcut")
         return presets.indices.contains(index) ? presets[index] : presets[0]
     }
 }
 
+/// Registers one shortcut for each use. Each has its own press, so one can be held while the other is released.
 final class HotKeys {
+    private final class Slot {
+        let use: RecordingUse
+        var binding: EventHotKeyRef?
+        var id: UInt32 = 0
+        var key: DictationKey?
+        var pressedAt: TimeInterval?
+        var releaseTimer: Timer?
+        init(_ use: RecordingUse) { self.use = use }
+        func clearPress() {
+            releaseTimer?.invalidate()
+            releaseTimer = nil
+            pressedAt = nil
+        }
+    }
     private static let signature: UInt32 = 0x4C574853
-    private var binding: EventHotKeyRef?
+    private let slots = RecordingUse.allCases.map(Slot.init)
     private var escapes = [EventHotKeyRef]()
     private var handler: EventHandlerRef?
     private var sequence: UInt32 = 0
-    private var activeID: UInt32 = 0
     private var cancelIDs = Set<UInt32>()
-    private var releaseTimer: Timer?
-    private var pressedAt: TimeInterval?
-    private(set) var current: DictationKey?
-    var onKey: ((Bool, TimeInterval) -> Void)?
+    var onKey: ((RecordingUse, Bool, TimeInterval) -> Void)?
     var onEscape: (() -> Void)?
+
+    private func slot(_ use: RecordingUse) -> Slot { slots.first { $0.use == use }! }
+    func key(for use: RecordingUse) -> DictationKey? { slot(use).key }
 
     func listen() -> Bool {
         var types = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
@@ -89,42 +108,36 @@ final class HotKeys {
             let time = GetEventTime(event)
             let id = key.id
             DispatchQueue.main.async {
-                if owner.activeID == id { owner.deliver(down, at: time) }
+                if let slot = owner.slots.first(where: { $0.binding != nil && $0.id == id }) { owner.deliver(slot, down, at: time) }
                 else if down && owner.cancelIDs.contains(id) { owner.onEscape?() }
             }
             return noErr
         }, 2, &types, Unmanaged.passUnretained(self).toOpaque(), &handler) == noErr
     }
 
-    private func deliver(_ down: Bool, at time: TimeInterval) {
-        guard let key = current else { return }
+    private func deliver(_ slot: Slot, _ down: Bool, at time: TimeInterval) {
+        guard let key = slot.key else { return }
         if down {
-            guard pressedAt == nil else { return }
-            pressedAt = time
+            guard slot.pressedAt == nil else { return }
+            slot.pressedAt = time
             let code = CGKeyCode(key.code)
             if CGEventSource.keyState(.combinedSessionState, key: code) {
                 var check = ReleaseCheck()
-                let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] timer in
-                    guard let self, timer === self.releaseTimer else { timer.invalidate(); return }
+                let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self, weak slot] timer in
+                    guard let self, let slot, timer === slot.releaseTimer else { timer.invalidate(); return }
                     if let up = check.missingRelease(at: GetCurrentEventTime(),
                             pressed: CGEventSource.keyState(.combinedSessionState, key: code)) {
-                        self.deliver(false, at: up)
+                        self.deliver(slot, false, at: up)
                     }
                 }
-                releaseTimer = timer
+                slot.releaseTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
             }
         } else {
-            guard let start = pressedAt, time >= start else { return }
-            clearPress()
+            guard let start = slot.pressedAt, time >= start else { return }
+            slot.clearPress()
         }
-        onKey?(down, time)
-    }
-
-    private func clearPress() {
-        releaseTimer?.invalidate()
-        releaseTimer = nil
-        pressedAt = nil
+        onKey?(slot.use, down, time)
     }
 
     private func register(_ code: Int, _ flags: Int) -> EventHotKeyRef? {
@@ -135,22 +148,30 @@ final class HotKeys {
         return ref
     }
 
-    func bind(_ key: DictationKey) -> Bool {
-        if current == key { return true }
-        guard key.valid, let ref = register(key.code, key.flags) else { return false }
-        clearPress()
-        if let binding { UnregisterEventHotKey(binding) }
-        binding = ref
-        current = key
-        activeID = sequence
+    /// Fails for a shortcut that is taken, also by the other use.
+    func bind(_ key: DictationKey, for use: RecordingUse) -> Bool {
+        let slot = slot(use)
+        if slot.key == key { return true }
+        guard key.valid, !slots.contains(where: { $0.key == key }), let ref = register(key.code, key.flags) else { return false }
+        unbind(use)
+        slot.binding = ref
+        slot.key = key
+        slot.id = sequence
         return true
+    }
+    func unbind(_ use: RecordingUse) {
+        let slot = slot(use)
+        slot.clearPress()
+        if let binding = slot.binding { UnregisterEventHotKey(binding) }
+        slot.binding = nil
+        slot.key = nil
     }
 
     // Register Escape only for the duration of an actual recording. A hold may leave
     // several modifiers pressed. Never take over the system force-quit shortcut.
-    func armEscape() -> Bool {
+    func armEscape(for use: RecordingUse) -> Bool {
         disarmEscape()
-        let flags = current?.flags ?? 0
+        let flags = key(for: use)?.flags ?? 0
         var masks = [0]
         for modifier in DictationKey.modifiers where flags & modifier != 0 {
             masks += masks.map { $0 | modifier }
@@ -171,9 +192,8 @@ final class HotKeys {
         cancelIDs.removeAll()
     }
     deinit {
-        clearPress()
         disarmEscape()
-        if let binding { UnregisterEventHotKey(binding) }
+        RecordingUse.allCases.forEach(unbind)
         if let handler { RemoveEventHandler(handler) }
     }
 }

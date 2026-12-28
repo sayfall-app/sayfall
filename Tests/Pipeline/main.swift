@@ -94,4 +94,20 @@ do {
     let reply = try partial.run(audio)
     expect(reply.text == "前半段" && reply.incomplete && once() == 1)
 }
+// A transcription asks for no second try, whoever started the session. The next dictation still gets one.
+do {
+    let (one, starts) = session("crash")
+    expect((try? one.run(audio, seconds: 5, retries: false)) == nil && starts() == 1)
+    expect(gives(one) == nil && starts() == 3)
+    let (other, count) = session("crash-once", retries: false)
+    expect((try? other.run(audio, seconds: 5, retries: true))?.text == "完整文字" && count() == 2)
+}
+// Giving way ends the request at once, not after its time is up.
+do {
+    let (slow, starts) = session("hang")
+    let began = ProcessInfo.processInfo.systemUptime
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { slow.stop() }
+    expect((try? slow.run(audio, seconds: 20, retries: false)) == nil && starts() == 1 && ProcessInfo.processInfo.systemUptime - began < 3)
+    slow.stop() // Nothing is running.
+}
 print("Passed \(checks) worker pipeline checks")

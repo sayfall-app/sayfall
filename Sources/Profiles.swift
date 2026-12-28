@@ -19,6 +19,12 @@ struct Profiles: Codable, Equatable {
         get { savedPolish ?? PolishOptions() }
         set { savedPolish = newValue }
     }
+    // Absent in settings from before 1.13.6. Asking is on unless the user turned it off.
+    private var savedOffers: Bool?
+    var offersEntries: Bool {
+        get { savedOffers ?? true }
+        set { savedOffers = newValue }
+    }
     var fixedMode: InputMode?
     var fallback: InputMode = .daily
     /// Only apps the user has set. Everything else uses the fallback mode.

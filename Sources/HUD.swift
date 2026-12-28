@@ -35,6 +35,9 @@ final class HUD: NSObject {
             window.hasShadow = true
             window.level = .floating
             window.hidesOnDeactivate = false
+            // With a Dock icon the user can hide the app. Dictation still needs the capsule.
+            window.canHide = false
+            window.isExcludedFromWindowsMenu = true
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         }
         panel.ignoresMouseEvents = false
@@ -153,7 +156,7 @@ final class HUD: NSObject {
     }
 
     /// `searching`: the input is not known yet, so stay clear of the bottom of the screen.
-    func record(mode: InputMode, target: Destination, searching: Bool, escape: Bool, instruction: String,
+    func record(mode: InputMode, note: Bool = false, target: Destination, searching: Bool, escape: Bool, instruction: String,
                 limit: TimeInterval, level: @escaping () -> Float?) {
         stopTimers()
         let start = ProcessInfo.processInfo.systemUptime
@@ -162,7 +165,7 @@ final class HUD: NSObject {
         locate(target)
         width = CapsuleLayout.width
         capsule.toolTip = L("拖动可移动，双击恢复自动位置")
-        capsule.start(mode: mode, escape: escape, instruction: instruction)
+        capsule.start(mode: mode, note: note, escape: escape, instruction: instruction)
         position()
         panel.orderFrontRegardless()
         let ticker = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -217,6 +220,26 @@ final class HUD: NSObject {
         caret = nil
         field = nil
         raised = false
+    }
+
+    /// Asks without taking the focus. `target`: the field to stay clear of, or nil to stay in place.
+    func show(_ offer: CapsuleOffer, near target: Destination?, duration: TimeInterval, onEnd: @escaping () -> Void) {
+        stopTimers()
+        hintView.text = ""
+        if let target { locate(target) }
+        capsule.toolTip = nil
+        width = capsule.show(offer)
+        position()
+        capsule.window?.invalidateCursorRects(for: capsule)
+        panel.orderFrontRegardless()
+        NSAccessibility.post(element: panel, notification: .announcementRequested,
+                             userInfo: [.announcement: offer.spoken, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+            self?.dismiss()
+            onEnd()
+        }
+        hide = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func show(_ message: String, duration: TimeInterval? = nil) {

@@ -70,6 +70,63 @@ if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--test" {
     exit(0)
 }
 
+// --test-transcribe <file> [model] [once]: the whole way of a file with the real engine, in a temporary folder.
+if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--test-transcribe" {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("sayfall-transcribe-\(getpid())")
+    let recognizer = Recognizer(), queue = DispatchQueue(label: "transcribe.test")
+    guard let speech = SpeechModel(rawValue: CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : "qwen") else { exit(2) }
+    let model = TranscribeModel(TranscriptStore(folder)), once = CommandLine.arguments.contains("once")
+    var last = Date(), longest = 0.0, passes = 0
+    model.host = .init(recognize: { audio, speech, done in
+        let start = Date()
+        TranscribeModel.recognize(audio, speech, recognizer, queue) { heard in
+            longest = max(longest, Date().timeIntervalSince(start))
+            passes += 1
+            done(heard)
+        }
+    }, cancel: { recognizer.stopBackground() }, model: { speech }, rules: { Corrections() }, add: { _ in false })
+    model.secondPass = !once
+    last = Date()
+    model.add([URL(fileURLWithPath: CommandLine.arguments[2])])
+    // "dictate <file>": like a dictation of two seconds again and again while the file is being transcribed.
+    var waits: [Double] = [], alone: [Double] = []
+    if let at = CommandLine.arguments.firstIndex(of: "dictate"), let reader = try? AudioReader(URL(fileURLWithPath: CommandLine.arguments[at + 1])), let words = try? reader.read(6 * 16_000) {
+        func dictate(_ done: @escaping (Double) -> Void) {
+            let start = Date()
+            queue.async { _ = try? recognizer.transcribe(words, rate: 16_000, language: "zh", model: speech); DispatchQueue.main.async { done(Date().timeIntervalSince(start)) } }
+        }
+        func again() {
+            guard waits.count < 12, model.items.first?.status == .running else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.3 + Double(waits.count % 5) * 0.17) {
+                model.held = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + (waits.count % 2 == 0 ? 0 : 2)) {
+                    if waits.count % 3 == 0 { recognizer.stopBackground() } // As when a piece takes too long.
+                    dictate { waits.append($0); model.held = false; again() }
+                }
+            }
+        }
+        func calm() { dictate { alone.append($0); if alone.count < 11 { calm() } } }
+        calm()
+        while alone.count < 11 { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: again)
+    }
+    while !(model.items.first.map { [.done, .failed, .stopped].contains($0.status) } ?? false) { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+    let seconds = Date().timeIntervalSince(last), text = model.current
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    FileHandle.standardError.write(Data(String(format: "%@ %.1f s for %.0f s of audio, %d requests, longest %.2f s, main process %ld MB, marks %d, blocks without second pass %d\n",
+        text?.status.rawValue ?? "", seconds, Double(text?.length ?? 0) / 16_000, passes, longest, usage.ru_maxrss / 1_048_576,
+        text?.blocks.flatMap(\.pieces).filter { $0.mark != nil }.count ?? 0, text?.blocks.filter { !$0.tidy }.count ?? 0).utf8))
+    if !waits.isEmpty {
+        func line(_ name: String, _ all: [Double]) -> String { String(format: "%@ median %.2f s, longest %.2f s of %d\n", name, all.sorted()[all.count / 2], all.max()!, all.count) }
+        FileHandle.standardError.write(Data((line("dictation alone", Array(alone.dropFirst())) + line("while transcribing", waits)).utf8))
+    }
+    print(text?.written(markdown: false, times: false) ?? "", terminator: "")
+    queue.sync { recognizer.unload() }
+    try? FileManager.default.removeItem(at: folder)
+    exit(text?.status == .done ? 0 : 1)
+}
+
 let application = NSApplication.shared
 let delegate = App()
 application.delegate = delegate
